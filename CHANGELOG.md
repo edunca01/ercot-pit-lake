@@ -9,12 +9,16 @@ Format: [Keep a Changelog](https://keepachangelog.com). Versioning: SemVer on th
 - The seven-day load forecast, wind and solar reports (`np3-565-cd`, `np4-732-cd`,
   `np4-737-cd`) now hold every hourly posting from 2025-12-01, backfilled from ERCOT's archive.
   Their catalog `collected_from` moves from 2026-09-17 to 2025-12-01T06:00:00Z.
+- ADR 0009 accepted: a family of point-in-time lakes (`docs/adr/0009-a-family-of-point-in-time-lakes.md`).
 
 ### Fixed
 - The solar production report (`np4-737-cd`) labels the spring-forward hour (01:00 CST to
   03:00 CDT) hour ending 03:00, where the other hourly reports call it 02:00. Ingestion
   refused those postings as naming a time that does not exist; both labels now give the same
   `interval_start`. A posting that used both would repeat a business key and is still refused.
+- The pipeline's reads of a small JSON object (a manifest) retry once when a concurrent
+  overwrite hands back two versions spliced together. Before, the freshness check could fail
+  on such a read and publish nothing for that run. No curated data or contract changes.
 
 ## [1.0.0] - 2026-09-30
 
