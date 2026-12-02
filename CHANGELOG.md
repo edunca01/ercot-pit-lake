@@ -5,6 +5,14 @@ Format: [Keep a Changelog](https://keepachangelog.com). Versioning: SemVer on th
 
 ## [Unreleased]
 
+### Added
+- `extra_watches` and `report_sections` entries accept `bucket_parameter`, the name of an SSM
+  parameter holding the bucket, as an alternative to `bucket` (not both), so a public config
+  need not name another system's bucket. Terraform resolves the parameter at plan time, grants
+  the read on the resolved bucket and key and passes the name to the Lambdas; entries that
+  use `bucket` or neither are unchanged. `config.yaml` now documents the freshness cadence
+  and what `stale_after_min` can sensibly be.
+
 ### Changed
 - The seven-day load forecast, wind and solar reports (`np3-565-cd`, `np4-732-cd`,
   `np4-737-cd`) now hold every hourly posting from 2025-12-01, backfilled from ERCOT's archive.

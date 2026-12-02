@@ -215,9 +215,11 @@ def _strings(obj: dict[str, Any], name: str) -> tuple[str, ...]:
 
 def read_section(lake: Lake, spec: ReportSection, *, region: str | None = None) -> Section | None:
     """None when the object does not exist: that system has nothing to say today."""
-    source = (
-        lake if spec.bucket is None else Lake(LakeConfig(root=f"s3://{spec.bucket}"), region=region)
-    )
+    try:
+        bucket = spec.resolved_bucket()
+    except ValueError as exc:  # an unresolved bucket is a problem, never the lake's own object
+        return Section(spec.title, error=f"{spec.where()}: {exc}")
+    source = lake if bucket is None else Lake(LakeConfig(root=f"s3://{bucket}"), region=region)
     if not source.exists(spec.key):
         return None
     try:
@@ -229,7 +231,7 @@ def read_section(lake: Lake, spec: ReportSection, *, region: str | None = None) 
             spec.title, _strings(obj, "problems"), _strings(obj, "kpis"), _strings(obj, "lines")
         )
     except (OSError, ValueError, TypeError) as exc:
-        return Section(spec.title, error=f"{spec.bucket or 'lake'}:{spec.key}: {exc}")
+        return Section(spec.title, error=f"{spec.where()}: {exc}")
 
 
 # -- alarm activity and ingest stats (CloudWatch) ----------------------------------------------

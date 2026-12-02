@@ -19,6 +19,11 @@ locals {
   # Heartbeats and report sections declared in config.yaml, by bucket: each key is readable,
   # and listable so that a missing object reads as missing rather than as access denied.
   extra_buckets = { for o in var.extra_objects : o.bucket_arn => o.key... }
+
+  # Entries that name their bucket by SSM parameter: Terraform resolved it (so the grant below
+  # names the real bucket) and passes the answer on, so the Lambdas make no SSM call. Absent
+  # when no entry uses a parameter.
+  watch_buckets_env = length(var.extra_bucket_names) > 0 ? { WATCH_BUCKETS = jsonencode(var.extra_bucket_names) } : {}
 }
 
 # -- Alert fan-out ------------------------------------------------------------------------------
@@ -235,9 +240,9 @@ resource "aws_lambda_function" "freshness" {
   }
 
   environment {
-    variables = {
+    variables = merge({
       LAKE_ROOT = "s3://${var.lake_bucket}"
-    }
+    }, local.watch_buckets_env)
   }
 
   logging_config {
@@ -335,14 +340,14 @@ resource "aws_lambda_function" "daily_report" {
   }
 
   environment {
-    variables = {
+    variables = merge({
       LAKE_ROOT            = "s3://${var.lake_bucket}"
       ALERTS_TOPIC_ARN     = local.email_enabled ? aws_sns_topic.alerts.arn : ""
       ACTIONS_TOPIC_ARN    = local.slack_enabled ? aws_sns_topic.actions.arn : ""
       INGEST_FUNCTION_NAME = var.ingest_function_name
       INGEST_LOG_GROUP     = var.ingest_log_group
       ALARM_PREFIX         = var.alarm_prefix
-    }
+    }, local.watch_buckets_env)
   }
 
   logging_config {

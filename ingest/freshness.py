@@ -103,12 +103,12 @@ def measure_product(lake: Lake, key: str, stale_after_min: int) -> Freshness:
 
 
 def measure_watch(lake: Lake, watch: ExtraWatch, *, region: str | None = None) -> Freshness:
-    source = (
-        lake
-        if watch.bucket is None
-        else Lake(LakeConfig(root=f"s3://{watch.bucket}"), region=region)
-    )
-    where = f"{watch.bucket or 'lake'}:{watch.key}"
+    where = watch.where()
+    try:
+        bucket = watch.resolved_bucket()
+    except ValueError as exc:  # an unresolved bucket must alarm, never read the lake instead
+        return Freshness(watch.name, "watch", watch.stale_after_min, problem=f"{where}: {exc}")
+    source = lake if bucket is None else Lake(LakeConfig(root=f"s3://{bucket}"), region=region)
     try:
         if not source.exists(watch.key):
             return Freshness(watch.name, "watch", watch.stale_after_min, problem=f"missing {where}")

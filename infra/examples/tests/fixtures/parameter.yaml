@@ -1,0 +1,23 @@
+# Entries naming their bucket by SSM parameter, beside the literal forms.
+products:
+  a-product:
+    schedule: "cron(*/5 * * * ? *)"
+
+extra_watches:
+  - name: in-lake
+    key: status/heartbeat.json
+    field: last_run
+    stale_after_min: 30
+  - name: by-parameter
+    key: manifests/x/latest.json
+    field: at
+    stale_after_min: 40
+    bucket_parameter: /example/consumer/bucket
+
+report_sections:
+  - title: By parameter
+    key: reports/x/daily.json
+    bucket_parameter: /example/consumer/bucket
+  - title: Literal
+    key: reports/y.json
+    bucket: other-bucket

@@ -169,6 +169,46 @@ def test_a_watch_in_another_bucket_reads_that_bucket(
     assert (f.problem, f.minutes(NOW)) == (None, 0.0)
 
 
+def test_a_watch_from_a_parameter_reads_the_resolved_bucket(
+    cfg: Settings, lake: Lake, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    other = Lake(LakeConfig(root=str(tmp_path / "other")))
+    other.write_json("hb.json", {"at": NOW.isoformat()})
+    seen: list[str] = []
+
+    def fake_lake(cfg_: LakeConfig, *, region: str | None = None) -> Lake:
+        seen.append(cfg_.root)
+        return other
+
+    monkeypatch.setattr(fr, "Lake", fake_lake)
+    monkeypatch.setenv("WATCH_BUCKETS", '{"/p/bucket": "resolved-bucket"}')
+    f = fr.measure_watch(lake, watch(key="hb.json", field="at", bucket_parameter="/p/bucket"))
+    assert seen == ["s3://resolved-bucket"]
+    assert (f.problem, f.minutes(NOW)) == (None, 0.0)
+
+
+@pytest.mark.parametrize("env", [None, "{}", '{"/other": "b"}', "not json", '{"/p/bucket": ""}'])
+def test_an_unresolved_parameter_is_stale_not_the_lake(
+    lake: Lake, monkeypatch: pytest.MonkeyPatch, env: str | None
+) -> None:
+    lake.write_json("hb.json", {"at": NOW.isoformat()})  # present in the lake: must not be read
+    if env is None:
+        monkeypatch.delenv("WATCH_BUCKETS", raising=False)
+    else:
+        monkeypatch.setenv("WATCH_BUCKETS", env)
+    f = fr.measure_watch(lake, watch(key="hb.json", field="at", bucket_parameter="/p/bucket"))
+    assert f.problem is not None
+    assert "/p/bucket" in f.problem
+    assert f.stale(NOW)
+
+
+def test_a_watch_gives_one_bucket_source() -> None:
+    with pytest.raises(ValidationError, match="not both"):
+        watch(bucket="a", bucket_parameter="/p")
+    assert watch().bucket is None
+    assert watch().bucket_parameter is None
+
+
 def test_watch_names_are_checked(cfg: Settings) -> None:
     with pytest.raises(ValidationError, match="String should match pattern"):
         watch(name="Has Spaces")

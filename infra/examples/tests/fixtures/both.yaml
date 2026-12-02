@@ -1,0 +1,12 @@
+# An entry naming its bucket twice is ambiguous: the plan must fail.
+products:
+  a-product:
+    schedule: "cron(*/5 * * * ? *)"
+
+extra_watches:
+  - name: ambiguous
+    key: status/heartbeat.json
+    field: last_run
+    stale_after_min: 30
+    bucket: other-bucket
+    bucket_parameter: /example/consumer/bucket

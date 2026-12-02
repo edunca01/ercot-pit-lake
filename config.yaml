@@ -34,17 +34,33 @@ state:
 # Heartbeats of other systems that freshness watches alongside the products. Each is a JSON
 # object with an ISO timestamp field; stale or missing, it counts into StaleProducts.
 #   - name: my-consumer            # metric dimension and log label
-#     key: status/my-consumer.json # relative to the lake root, or to `bucket`
+#     key: status/my-consumer.json # relative to the lake root, or to the bucket below
 #     field: last_run              # ISO 8601 timestamp
-#     stale_after_min: 30
-#     bucket: other-bucket         # optional
+#     stale_after_min: 30          # see "Cadence" below
+#     bucket: other-bucket         # optional: another bucket, by name
+#     bucket_parameter: /my/param  # optional, instead of `bucket` (not both): the SSM parameter
+#                                  # holding that bucket's name, so this file never names it
+# With `bucket_parameter` the deployment's Terraform reads the parameter at plan time, grants
+# the read on that bucket and key, and hands the Lambdas the resolved name; nothing reads SSM
+# at run time. A changed parameter value therefore takes effect at the next apply, and until
+# then the old bucket is the one read. An entry whose parameter was not resolved is reported
+# stale (or as a problem in a report section); it never falls back to the lake's own bucket.
+#
+# Cadence. The freshness Lambda runs every 5 minutes and the alarm needs 3 consecutive stale
+# checks, so a heartbeat that stops is first counted stale between `stale_after_min` and
+# `stale_after_min` + 5 minutes after its last good value, and the alarm fires about 10 to 15
+# minutes after that (about `stale_after_min` + 15 to 20 minutes in all, worst case an hour
+# for 40). A limit shorter than 5 minutes (the check) plus the period at which the watched
+# object is rewritten is meaningless: it would flap. Leave at least two missed writes of
+# margin: for an object rewritten every 15 minutes, 40 is sound and 20 is not.
 extra_watches: []
 
 # Sections of the daily report that other systems fill: a JSON object with optional string lists
 # `problems` (join "needs attention"), `kpis` (Slack and email) and `lines` (email only).
 #   - title: My consumer           # section heading
-#     key: status/my-report.json   # relative to the lake root, or to `bucket`
+#     key: status/my-report.json   # relative to the lake root, or to the bucket below
 #     bucket: other-bucket         # optional
+#     bucket_parameter: /my/param  # optional, instead of `bucket` (not both); as for watches
 report_sections: []
 
 lake:
