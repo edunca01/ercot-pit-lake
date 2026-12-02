@@ -16,7 +16,15 @@ repository runs `apply`.
 - **Schedules:** every product under `products:` gets one schedule with its `schedule` cron,
   in Central time. There is no switch per product: listed means collected.
 - **Extra objects:** each `extra_watches` and `report_sections` entry grants the freshness and
-  report role read access to exactly that key, in the lake bucket or in the entry's `bucket`.
+  report role read access to exactly that key, in the lake bucket or in the entry's bucket.
+  An entry names that bucket with `bucket`, or with `bucket_parameter`, the SSM parameter that
+  holds it (not both). For a parameter the root reads it with a data source at plan time, so
+  the grant names the real bucket and key, and passes the resolved name to both Lambdas in
+  `WATCH_BUCKETS`; they make no SSM call and need no extra permission. A changed parameter
+  value takes effect at the next apply. An entry with neither reads the lake's own bucket; one
+  with both fails the plan. Entries that use `bucket` or neither change nothing in the plan.
+  The freshness check's cadence and what `stale_after_min` can sensibly be are in
+  `config.yaml`.
 - **Contract version:** read from `lake/src/ercot_lake/contract.py` and published as
   `/ercot-pit-lake/contract_version`.
 

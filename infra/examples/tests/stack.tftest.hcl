@@ -106,3 +106,61 @@ run "extra_objects_from_config" {
     error_message = "watch and section keys resolve against the lake unless they name a bucket"
   }
 }
+
+run "extra_objects_by_parameter" {
+  command = apply
+
+  variables {
+    config_path = "tests/fixtures/parameter.yaml"
+  }
+
+  override_data {
+    target = data.aws_ssm_parameter.extra_bucket["/example/consumer/bucket"]
+    values = {
+      value = "resolved-consumer-bucket"
+    }
+  }
+
+  assert {
+    condition = local.extra_objects == [
+      { bucket_arn = "arn:aws:s3:::test-lake-123456789012", key = "status/heartbeat.json" },
+      { bucket_arn = "arn:aws:s3:::resolved-consumer-bucket", key = "manifests/x/latest.json" },
+      { bucket_arn = "arn:aws:s3:::resolved-consumer-bucket", key = "reports/x/daily.json" },
+      { bucket_arn = "arn:aws:s3:::other-bucket", key = "reports/y.json" },
+    ]
+    error_message = "the grant names the bucket the parameter holds, and never the lake's own"
+  }
+
+  assert {
+    condition     = local.extra_bucket_names == { "/example/consumer/bucket" = "resolved-consumer-bucket" } && length(local.extra_parameters) == 1
+    error_message = "one lookup per distinct parameter"
+  }
+}
+
+run "no_parameter_no_lookup_no_variable" {
+  command = apply
+
+  variables {
+    config_path = "tests/fixtures/config.yaml"
+  }
+
+  assert {
+    condition     = length(data.aws_ssm_parameter.extra_bucket) == 0 && length(local.extra_bucket_names) == 0 && length(local.extra_entry_errors) == 0
+    error_message = "entries with a literal bucket (or none) change nothing: no lookup, nothing resolved"
+  }
+}
+
+run "both_bucket_forms_fail" {
+  command = plan
+
+  variables {
+    config_path = "tests/fixtures/both.yaml"
+  }
+
+  assert {
+    condition     = local.extra_entry_errors == ["ambiguous: give bucket or bucket_parameter, not both"]
+    error_message = "the ambiguous entry is named"
+  }
+
+  expect_failures = [data.aws_caller_identity.current]
+}

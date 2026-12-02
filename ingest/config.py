@@ -155,16 +155,57 @@ class Product(_Strict):
         return self
 
 
+WATCH_BUCKETS_ENV = "WATCH_BUCKETS"
+
+
+def _one_bucket_source(bucket: str | None, bucket_parameter: str | None) -> None:
+    if bucket is not None and bucket_parameter is not None:
+        msg = "give `bucket` or `bucket_parameter`, not both"
+        raise ValueError(msg)
+
+
+def resolve_bucket(bucket: str | None, bucket_parameter: str | None) -> str | None:
+    """The bucket an entry reads: its literal ``bucket``, else the bucket the deployment resolved
+    for ``bucket_parameter`` (a JSON object ``{parameter name: bucket}`` in ``WATCH_BUCKETS``,
+    written by Terraform), else None for the lake's own bucket. A parameter that was not
+    resolved is an error, never the lake's bucket."""
+    if bucket_parameter is None:
+        return bucket
+    try:
+        resolved = json.loads(os.environ.get(WATCH_BUCKETS_ENV) or "{}")[bucket_parameter]
+    except (KeyError, ValueError, TypeError):
+        msg = f"bucket_parameter {bucket_parameter!r} was not resolved (no {WATCH_BUCKETS_ENV})"
+        raise ValueError(msg) from None
+    if not isinstance(resolved, str) or not resolved:
+        msg = f"bucket_parameter {bucket_parameter!r} resolved to no bucket name"
+        raise ValueError(msg)
+    return resolved
+
+
 class ExtraWatch(_Strict):
     """Something outside this pipeline whose heartbeat freshness also watches: a JSON object
     holding an ISO timestamp. Stale or missing, it counts into StaleProducts like a product.
     The pipeline knows only the object's location, never what system writes it."""
 
     name: str = Field(pattern=r"^[a-z0-9][a-z0-9-]*$")  # the metric dimension and log label
-    key: str  # object key, relative to the lake root unless `bucket` is set
+    key: str  # object key, relative to the lake root unless a bucket is given
     field: str  # the JSON field with an ISO 8601 timestamp (an offset, or UTC is assumed)
     stale_after_min: int = Field(gt=0)
     bucket: str | None = None  # another bucket this deployment may read
+    # Alternative to `bucket`: the SSM parameter holding the bucket name, so a public config
+    # need not name it. Terraform resolves it and grants the read (see WATCH_BUCKETS_ENV).
+    bucket_parameter: str | None = None
+
+    @model_validator(mode="after")
+    def _one_source(self) -> ExtraWatch:
+        _one_bucket_source(self.bucket, self.bucket_parameter)
+        return self
+
+    def resolved_bucket(self) -> str | None:
+        return resolve_bucket(self.bucket, self.bucket_parameter)
+
+    def where(self) -> str:
+        return f"{self.bucket_parameter or self.bucket or 'lake'}:{self.key}"
 
 
 class ReportSection(_Strict):
@@ -173,8 +214,20 @@ class ReportSection(_Strict):
     ``lines`` (email only). A missing object skips the section."""
 
     title: str
-    key: str  # object key, relative to the lake root unless `bucket` is set
+    key: str  # object key, relative to the lake root unless a bucket is given
     bucket: str | None = None
+    bucket_parameter: str | None = None  # as for ExtraWatch
+
+    @model_validator(mode="after")
+    def _one_source(self) -> ReportSection:
+        _one_bucket_source(self.bucket, self.bucket_parameter)
+        return self
+
+    def resolved_bucket(self) -> str | None:
+        return resolve_bucket(self.bucket, self.bucket_parameter)
+
+    def where(self) -> str:
+        return f"{self.bucket_parameter or self.bucket or 'lake'}:{self.key}"
 
 
 class Settings(_Strict):

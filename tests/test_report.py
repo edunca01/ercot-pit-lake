@@ -12,6 +12,7 @@ from typing import Any
 
 import pyarrow as pa
 import pytest
+from pydantic import ValidationError
 
 import ingest.handler as handler
 from ercot_lake.contract import curated_key, raw_key
@@ -172,6 +173,46 @@ def test_sections_add_problems_kpis_and_lines(lake: Lake, cfg: Settings) -> None
     text = report.render_email(r)
     assert "CONSUMER\n  runs today: 96\n  detail one" in text
     assert "detail one" not in report.render_slack(r)["content"]["description"]  # email only
+
+
+def test_a_section_from_a_parameter_reads_the_resolved_bucket(
+    lake: Lake, cfg: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    other = Lake(LakeConfig(root=str(tmp_path / "other")))
+    other.write_json("r.json", {"kpis": ["runs today: 96"]})
+    seen: list[str] = []
+
+    def fake_lake(cfg_: LakeConfig, *, region: str | None = None) -> Lake:
+        seen.append(cfg_.root)
+        return other
+
+    monkeypatch.setattr(report, "Lake", fake_lake)
+    monkeypatch.setenv("WATCH_BUCKETS", '{"/p/bucket": "resolved-bucket"}')
+    s = with_sections(
+        cfg, ReportSection(title="Consumer", key="r.json", bucket_parameter="/p/bucket")
+    )
+    r = report.build(s, lake, now=NOW)
+    assert seen == ["s3://resolved-bucket"]
+    assert "Consumer: runs today: 96" in r.kpis()
+
+
+def test_an_unresolved_section_parameter_is_a_problem_not_the_lake(
+    lake: Lake, cfg: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lake.write_json("r.json", {"kpis": ["from the lake"]})  # must not be read
+    monkeypatch.delenv("WATCH_BUCKETS", raising=False)
+    s = with_sections(
+        cfg, ReportSection(title="Consumer", key="r.json", bucket_parameter="/p/bucket")
+    )
+    r = report.build(s, lake, now=NOW)
+    (problem,) = [p for p in r.problems() if "report section" in p]
+    assert "/p/bucket" in problem
+    assert "from the lake" not in report.render_email(r)
+
+
+def test_a_section_gives_one_bucket_source() -> None:
+    with pytest.raises(ValidationError, match="not both"):
+        ReportSection(title="T", key="k", bucket="a", bucket_parameter="/p")
 
 
 def test_a_missing_section_is_skipped(lake: Lake, cfg: Settings) -> None:

@@ -55,6 +55,12 @@ variable "extra_objects" {
   default     = []
 }
 
+variable "extra_bucket_names" {
+  description = "Bucket names resolved from the bucket_parameter of extra watches and report sections, by parameter name. Handed to the Lambdas as WATCH_BUCKETS; unset when empty."
+  type        = map(string)
+  default     = {}
+}
+
 variable "schedule_group" {
   type    = string
   default = "ercot"

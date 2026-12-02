@@ -2,7 +2,15 @@
 # config.yaml is the single source of products, schedules and the extra objects the freshness
 # and report Lambdas read, so adding a product never touches Terraform.
 
-data "aws_caller_identity" "current" {}
+data "aws_caller_identity" "current" {
+  # The one data source that always exists, so config.yaml is checked on every plan.
+  lifecycle {
+    precondition {
+      condition     = length(local.extra_entry_errors) == 0
+      error_message = "extra_watches / report_sections in config.yaml: ${join("; ", local.extra_entry_errors)}"
+    }
+  }
+}
 
 locals {
   config = yamldecode(file("${path.module}/${var.config_path}"))
@@ -18,16 +26,43 @@ locals {
   account_id = data.aws_caller_identity.current.account_id
 
   # Objects outside curated/ and manifests/ the freshness and report Lambdas read: keys are
-  # relative to the lake root unless the entry names its own bucket.
+  # relative to the lake root unless the entry names its own bucket, either literally
+  # (`bucket`) or as the SSM parameter that holds it (`bucket_parameter`).
+  extra_entries = concat(
+    try(local.config.extra_watches, []),
+    try(local.config.report_sections, []),
+  )
+
+  extra_parameters = toset([for o in local.extra_entries : o.bucket_parameter if try(o.bucket_parameter, null) != null])
+
+  # Parameter name -> bucket name, resolved here so the grant names the real bucket and the
+  # Lambdas need no SSM access. A changed parameter value reaches both at the next apply.
+  extra_bucket_names = { for name, p in data.aws_ssm_parameter.extra_bucket : name => nonsensitive(p.value) }
+
+  # An entry names at most one bucket source; both is ambiguous. An entry with neither reads
+  # the lake's own bucket. A parameter that cannot be read fails the plan: it never falls back.
+  extra_entry_errors = [
+    for o in local.extra_entries :
+    "${try(o.name, o.title)}: give bucket or bucket_parameter, not both"
+    if try(o.bucket, null) != null && try(o.bucket_parameter, null) != null
+  ]
+
   extra_objects = [
-    for o in concat(
-      try(local.config.extra_watches, []),
-      try(local.config.report_sections, []),
-      ) : {
-      bucket_arn = try(o.bucket, null) == null ? module.storage.lake_bucket_arn : "arn:aws:s3:::${o.bucket}"
-      key        = o.key
+    for o in local.extra_entries : {
+      bucket_arn = (
+        try(o.bucket_parameter, null) != null ? "arn:aws:s3:::${local.extra_bucket_names[o.bucket_parameter]}" :
+        try(o.bucket, null) != null ? "arn:aws:s3:::${o.bucket}" :
+        module.storage.lake_bucket_arn
+      )
+      key = o.key
     }
   ]
+}
+
+data "aws_ssm_parameter" "extra_bucket" {
+  for_each = local.extra_parameters
+
+  name = each.key
 }
 
 module "storage" {
@@ -69,6 +104,7 @@ module "observability" {
   lake_bucket_arn      = module.storage.lake_bucket_arn
   schedule_group       = module.compute.schedule_group
   extra_objects        = local.extra_objects
+  extra_bucket_names   = local.extra_bucket_names
 }
 
 module "ci" {
