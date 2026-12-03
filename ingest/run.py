@@ -63,6 +63,9 @@ class RunSummary:
     status: str = "ok"
     error: str | None = None
     deferred: str | None = None  # first doc listed but not yet downloadable; next run resumes
+    # Documents ingested although they were stamped at or before the watermark: ERCOT listed
+    # them only after a later posting had been taken (see ``resolve_window``).
+    late_docs: int = 0
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -83,16 +86,24 @@ class RunSummary:
             "status": self.status,
             "error": self.error,
             "deferred": self.deferred,
+            "late_docs": self.late_docs,
         }
 
 
 def resolve_window(
     product: Product, wm: Watermark, *, now: datetime, explicit: Window | None
 ) -> Window:
+    """A scheduled run lists from ``lookback_min`` before the watermark, not from the watermark.
+
+    ERCOT normally lists a posting 3 to 4 minutes after its stamp but sometimes much later; a
+    posting that shows up after a later-stamped one was ingested sits behind the watermark. The
+    span before the watermark is listed again so ``run_product`` can take what the lake lacks.
+    """
     if explicit is not None:
         return explicit
-    start = wm.last_posted_at or (now - timedelta(hours=product.initial_lookback_hours))
-    return Window(start, now)
+    if wm.last_posted_at is None:
+        return Window(now - timedelta(hours=product.initial_lookback_hours), now)
+    return Window(wm.last_posted_at - timedelta(minutes=product.lookback_min), now)
 
 
 # -- document sources ----------------------------------------------------------------------
@@ -288,6 +299,25 @@ class Run:
     window: Window
     update_watermark: bool = True
     delivery_range: tuple[date, date] | None = None
+    # Scheduled run over a lookback window: a document stamped at or before the watermark is
+    # ingested only if its raw object is absent from the lake.
+    skip_present_behind_watermark: bool = False
+
+
+class _RawPresence:
+    """Which raw postings the lake holds, from one listing per posting date (a posting's raw
+    key carries its CT date). Strongly consistent on S3; one LIST call covers a whole day."""
+
+    def __init__(self, lake: Lake, product: str) -> None:
+        self._lake, self._product = lake, product
+        self._by_prefix: dict[str, set[str]] = {}
+
+    def has(self, posted_at: datetime) -> bool:
+        key = raw_key(self._product, posted_at)
+        prefix = key.rsplit("/", 1)[0] + "/"
+        if prefix not in self._by_prefix:
+            self._by_prefix[prefix] = set(self._lake.list_keys(prefix))
+        return key in self._by_prefix[prefix]
 
 
 def run_product(run: Run) -> RunSummary:
@@ -304,8 +334,13 @@ def run_product(run: Run) -> RunSummary:
         window.post_to.isoformat(),
         wm.last_posted_at,
     )
+    mark = wm.last_posted_at  # the watermark when the run began; docs behind it are late
+    presence = _RawPresence(lake, product.key) if run.skip_present_behind_watermark else None
     try:
         for doc in run.docs:
+            late = presence is not None and mark is not None and doc.posted_at <= mark
+            if late and presence is not None and presence.has(doc.posted_at):
+                continue  # in the lake already: raw lands first, curated follows
             try:
                 res = ingest_doc(
                     product,
@@ -315,6 +350,11 @@ def run_product(run: Run) -> RunSummary:
                     delivery_range=run.delivery_range,
                 )
             except DocumentNotReadyError as exc:
+                if late:
+                    # Behind the watermark nothing waits on it; a later run retries while the
+                    # posting is inside the lookback.
+                    log.warning("%s: late %s; trying again next run", product.key, exc)
+                    continue
                 # Docs are oldest-first; a later one cannot be taken before this one without
                 # leaving a hole under the watermark. Stop here, watermark untouched.
                 summary.deferred = doc.name
@@ -323,14 +363,29 @@ def run_product(run: Run) -> RunSummary:
             summary.docs += 1
             summary.rows_written += res.rows
             summary.partitions |= res.partitions
-            summary.last_posted_at = doc.posted_at
+            if not late:
+                summary.last_posted_at = doc.posted_at
             latest = res.latest_interval_start
             if latest and (
                 summary.latest_interval_start is None or latest > summary.latest_interval_start
             ):
                 summary.latest_interval_start = latest
-            if run.update_watermark:
-                wm = _ok(wm, last_posted_at=doc.posted_at)
+            if late:
+                summary.late_docs += 1
+                behind = (now_utc() - doc.posted_at).total_seconds() / 60
+                log.warning(
+                    "%s: late document %s posted=%s, %.0f min late; ingested behind the "
+                    "watermark %s",
+                    product.key,
+                    doc.name,
+                    doc.posted_at.isoformat(),
+                    behind,
+                    mark.isoformat() if mark else None,
+                )
+            elif run.update_watermark:
+                # never backwards: the watermark is the greatest posting stamp ingested
+                newest = max(doc.posted_at, wm.last_posted_at or doc.posted_at)
+                wm = _ok(wm, last_posted_at=newest)
                 state.put(wm)
             log.info(
                 "%s: %s posted=%s rows=%d partitions=%s",
@@ -380,8 +435,11 @@ def _write_manifest(lake: Lake, product: Product, summary: RunSummary) -> None:
     """manifests/<product>/latest.json: last successful run; data fields survive empty runs."""
     key = manifest_key(product.key)
     manifest: dict[str, Any] = {**summary.as_dict(), "schema_version": SCHEMA_VERSION}
-    if summary.docs == 0 and lake.exists(key):
+    if summary.last_posted_at is None and lake.exists(key):
+        # Nothing new ahead of the watermark (an idle run, or one that only took late documents):
+        # last_posted_at stays the newest posting, and so does the newest interval.
         prev = lake.read_json(key)
-        for k in ("last_posted_at", "latest_interval_start", "partitions"):
+        keep = ("last_posted_at", "latest_interval_start")
+        for k in keep if summary.docs else (*keep, "partitions"):
             manifest[k] = prev.get(k)
     lake.write_json(key, manifest)

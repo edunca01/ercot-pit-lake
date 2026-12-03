@@ -62,7 +62,10 @@ def test_resolve_window_uses_lookback_then_watermark(cfg: Settings) -> None:
     w = resolve_window(p, Watermark(product=p.key), now=T0, explicit=None)
     assert w == Window(T0 - timedelta(hours=p.initial_lookback_hours), T0)
     resumed = Watermark(product=p.key, last_posted_at=T0 - timedelta(minutes=15))
-    assert resolve_window(p, resumed, now=T0, explicit=None).post_from == resumed.last_posted_at
+    assert resolve_window(p, resumed, now=T0, explicit=None).post_from == (
+        resumed.last_posted_at - timedelta(minutes=p.lookback_min)
+    )
+    assert p.lookback_min == 60
     explicit = Window(T0 - timedelta(days=1), T0)
     assert resolve_window(p, Watermark(product=p.key), now=T0, explicit=explicit) == explicit
 
@@ -130,11 +133,12 @@ def test_failure_keeps_watermark_at_last_good_doc_and_the_next_run_resumes(env: 
     assert wm.last_posted_at == T0  # past the good doc, not the bad one
     assert not lake.exists(manifest_key(product.key))  # no manifest on failure
 
-    # The next scheduled run lists from the watermark and picks up exactly the missing doc.
+    # The next scheduled run lists from the lookback and picks up exactly the missing doc: the
+    # good one is behind the watermark and already in the lake.
     listing = [good, second]
     resumed = resolve_window(product, wm, now=T0 + timedelta(hours=1), explicit=None)
     todo = [d for d in listing if resumed.post_from < d.posted_at <= resumed.post_to]
-    s = run(env, todo, resumed)
+    s = run(env, todo, resumed, skip_present_behind_watermark=True)
     assert (s.docs, s.status) == (1, "ok")  # type: ignore[attr-defined]
     assert state.get(product.key).last_posted_at == second.posted_at
     assert len(lake.list_keys("curated/np6-905-cd")) == 2
@@ -258,3 +262,167 @@ def test_a_posting_that_repeats_a_business_key_fails_loudly(env: Env) -> None:
 def test_the_same_point_under_two_types_is_not_a_repeat(env: Env) -> None:
     rows = "09/04/2026,11,4,LZ_HOUSTON,LZ,30.0,N\n09/04/2026,11,4,LZ_HOUSTON,LZEW,30.5,N\n"
     assert run(env, [doc(T0, rows)], Window(T0 - timedelta(hours=1), T0)).rows_written == 2  # type: ignore[attr-defined]
+
+
+# -- a posting listed only after a later-stamped one was ingested ------------------------------
+
+
+class _Ercot:
+    """What the archive lists at each moment: a posting is visible from its ``visible_at``.
+    Mirrors the client's filter (``post_from < posted_at <= post_to``, oldest first)."""
+
+    def __init__(self) -> None:
+        self.docs: list[tuple[datetime, Doc]] = []  # (visible_at, doc)
+        self.downloads: list[datetime] = []
+
+    def add(self, posted_at: datetime, visible_at: datetime, rows: str) -> None:
+        base = doc(posted_at, rows)
+
+        def load(p: datetime = posted_at, b: Doc = base) -> bytes:
+            self.downloads.append(p)
+            return b.load()
+
+        self.docs.append((visible_at, Doc(posted_at, base.name, load)))
+
+    def listing(self, window: Window, now: datetime) -> list[Doc]:
+        return sorted(
+            (d for seen, d in self.docs if seen <= now and window.post_from < d.posted_at),
+            key=lambda d: d.posted_at,
+        )
+
+
+class _CountingLake(Lake):
+    lists = 0
+
+    def list_keys(self, prefix: str) -> list[str]:
+        type(self).lists += 1
+        return super().list_keys(prefix)
+
+
+def _scheduled(env: Env, ercot: _Ercot, now: datetime) -> object:
+    product, lake, state = env
+    window = resolve_window(product, state.get(product.key), now=now, explicit=None)
+    return run_product(
+        Run(
+            product,
+            lake,
+            state,
+            ercot.listing(window, now),
+            Window(window.post_from, now),
+            skip_present_behind_watermark=True,
+        )
+    )
+
+
+def _late_env(env: Env) -> tuple[Env, _Ercot, list[datetime]]:
+    product, lake, state = env
+    counting = _CountingLake(LakeConfig(root=lake.root))
+    posts = [T0 + timedelta(minutes=15 * i) for i in range(3)]
+    ercot = _Ercot()
+    for i, p in enumerate(posts):
+        # the second posting becomes listable only after the third was ingested
+        seen = posts[2] + timedelta(minutes=6) if i == 1 else p + timedelta(minutes=1)
+        ercot.add(p, seen, f"09/04/2026,{11 + (i + 3) // 4},{(i + 3) % 4 + 1},HB_NORTH,HU,1.0,N\n")
+    return (product, counting, state), ercot, posts
+
+
+def test_a_posting_listed_late_is_ingested_once_with_a_warning(
+    env: Env, caplog: pytest.LogCaptureFixture
+) -> None:
+    e, ercot, posts = _late_env(env)
+    product, lake, state = e
+    _scheduled(e, ercot, posts[0] + timedelta(minutes=3))
+    s2 = _scheduled(e, ercot, posts[2] + timedelta(minutes=3))  # takes 3rd; 2nd not yet listed
+    assert s2.docs == 1 and s2.late_docs == 0  # type: ignore[attr-defined]
+    assert state.get(product.key).last_posted_at == posts[2]
+    manifest_before = lake.read_json(manifest_key(product.key))
+
+    with caplog.at_level("WARNING", logger="ingest.run"):
+        s3 = _scheduled(e, ercot, posts[2] + timedelta(minutes=7))  # now listed, behind
+    assert (s3.docs, s3.late_docs, s3.status) == (1, 1, "ok")  # type: ignore[attr-defined]
+    assert s3.last_posted_at is None  # type: ignore[attr-defined]
+    line = next(r.getMessage() for r in caplog.records if "late document" in r.getMessage())
+    assert posts[1].isoformat() in line and "min late" in line and product.key in line
+
+    # the watermark and the manifest's newest posting did not move backwards
+    assert state.get(product.key).last_posted_at == posts[2]
+    manifest = lake.read_json(manifest_key(product.key))
+    assert manifest["last_posted_at"] == manifest_before["last_posted_at"] == posts[2].isoformat()
+    assert manifest["late_docs"] == 1
+    keys = lake.list_keys("curated/np6-905-cd")
+    assert len(keys) == 3 and len(set(keys)) == 3
+    t = pq.read_table(
+        Path(lake.root) / "curated/np6-905-cd/date=2026-09-04/part-20260904T161701Z.parquet"
+    )
+    assert t.column("posted_at").to_pylist() == [posts[1]]  # ERCOT's stamp, our own ingested_at
+    assert t.column("ingested_at").to_pylist()[0] > posts[1]
+
+    # further runs: nothing is fetched again, nothing duplicated
+    ercot.downloads.clear()
+    for minute in (8, 9, 10):
+        s = _scheduled(e, ercot, posts[2] + timedelta(minutes=minute))
+        assert (s.docs, s.late_docs) == (0, 0)  # type: ignore[attr-defined]
+    assert ercot.downloads == []
+    assert lake.list_keys("curated/np6-905-cd") == keys
+
+
+def test_a_document_already_in_the_lake_is_not_fetched_again(env: Env) -> None:
+    e, ercot, posts = _late_env(env)
+    _scheduled(e, ercot, posts[0] + timedelta(minutes=3))
+    _scheduled(e, ercot, posts[2] + timedelta(minutes=3))
+    ercot.downloads.clear()
+    # run again with the first two postings (one behind the watermark, present) in the listing
+    s = _scheduled(e, ercot, posts[2] + timedelta(minutes=4))
+    assert s.docs == 0  # type: ignore[attr-defined]
+    assert ercot.downloads == []
+
+
+def test_an_idle_scheduled_run_makes_one_lake_listing(env: Env) -> None:
+    e, ercot, posts = _late_env(env)
+    _scheduled(e, ercot, posts[2] + timedelta(minutes=3))
+    _CountingLake.lists = 0
+    _scheduled(e, ercot, posts[2] + timedelta(minutes=4))
+    assert _CountingLake.lists == 1  # one LIST of the day's raw prefix, no per-document call
+
+
+def test_a_late_document_that_is_not_downloadable_yet_does_not_hold_back_newer_ones(
+    env: Env,
+) -> None:
+    product, _, state = env
+    first, mid, last = T0, T0 + timedelta(minutes=15), T0 + timedelta(minutes=30)
+    ok = [doc(first, "09/04/2026,11,4,HB_NORTH,HU,1.0,N\n")]
+    s = run(env, ok, Window(first - timedelta(hours=1), first))
+    assert s.docs == 1  # type: ignore[attr-defined]
+
+    def not_ready() -> bytes:
+        msg = "listed but not downloadable yet"
+        raise DocumentNotReadyError(msg)
+
+    docs = [
+        Doc(mid, "late", not_ready),
+        doc(last, "09/04/2026,12,1,HB_NORTH,HU,2.0,N\n"),
+    ]
+    s2 = run(env, docs, Window(first, last), skip_present_behind_watermark=False)
+    assert s2.deferred == "late" and s2.docs == 0  # type: ignore[attr-defined]  # ahead: defers
+
+    state.put(Watermark(product=product.key, last_posted_at=last))
+    docs = [
+        Doc(mid, "late", not_ready),
+        doc(last + timedelta(minutes=15), "09/04/2026,12,2,HB_NORTH,HU,3.0,N\n"),
+    ]
+    s3 = run(
+        env, docs, Window(first, last + timedelta(minutes=15)), skip_present_behind_watermark=True
+    )
+    assert s3.deferred is None and s3.docs == 1 and s3.late_docs == 0  # type: ignore[attr-defined]
+
+
+def test_watermark_never_moves_back_on_an_explicit_older_window(env: Env) -> None:
+    product, _, state = env
+    new = T0 + timedelta(minutes=30)
+    run(env, [doc(new, "09/04/2026,12,1,HB_NORTH,HU,2.0,N\n")], Window(T0, new))
+    run(
+        env,
+        [doc(T0 + timedelta(minutes=15), "09/04/2026,11,4,HB_NORTH,HU,1.0,N\n")],
+        Window(T0, new),
+    )
+    assert state.get(product.key).last_posted_at == new

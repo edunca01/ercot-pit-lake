@@ -465,3 +465,65 @@ def test_the_daily_report_handler_without_channels(
     assert out["sent"] == []  # no topics: SNS is never created, the report is logged
     assert "ercot-data-stale is in ALARM right now" in out["problems"]
     assert {c["product"] for c in out["coverage"]} == {"np6-905-cd"}
+
+
+# -- completeness: one missing posting -----------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("day", "n"), [(date(2026, 12, 2), 96), (date(2026, 11, 1), 100), (date(2026, 3, 8), 92)]
+)
+def test_a_full_day_is_complete_and_one_missing_posting_is_a_problem(
+    lake: Lake, cfg: Settings, day: date, n: int
+) -> None:
+    """The case behind a late-listed document: every interval but one is present."""
+    now = ct(day.year, day.month, day.day, 12) + timedelta(days=1)
+    starts = report.day_intervals(day, 15)
+    assert len(starts) == n
+    s = only(cfg, "np6-905-cd", collected_from=None)
+
+    write(lake, "np6-905-cd", day, starts, now - timedelta(days=1))
+    (full,) = [c for c in report.coverage(s, lake, now=now) if c.delivery_date == day]
+    assert full.complete and (full.expected, full.present) == (n, n)
+    assert not [p for p in report.build(s, lake, now=now).problems() if str(day) in p]
+
+    hole = starts[len(starts) // 2]
+    lake2 = Lake(LakeConfig(root=str(Path(lake.root).parent / "lake2")))
+    write(lake2, "np6-905-cd", day, [t for t in starts if t != hole], now - timedelta(days=1))
+    (short,) = [c for c in report.coverage(s, lake2, now=now) if c.delivery_date == day]
+    assert (short.expected, short.present, short.missing) == (n, n - 1, (hole,))
+    (problem,) = [p for p in report.build(s, lake2, now=now).problems() if str(day) in p]
+    assert f"{day}: 1 intervals missing" in problem
+    assert f"{utc_to_ct_hhmm(hole)} CT" in problem
+
+
+def utc_to_ct_hhmm(t: datetime) -> str:
+    return t.astimezone(CT).strftime("%H:%M")
+
+
+def test_documents_taken_late_are_counted_from_the_ingest_log(lake: Lake, cfg: Settings) -> None:
+    def event(minutes_ago: int, message: str) -> dict[str, Any]:
+        at = NOW - timedelta(minutes=minutes_ago)
+        return {"timestamp": int(at.timestamp() * 1000), "message": message}
+
+    late = json.dumps(
+        {"level": "WARNING", "message": "np6-905-cd: late document x posted=t, 31 min late"}
+    )
+    other = json.dumps({"level": "WARNING", "message": "np6-905-cd: empty CSV member"})
+    aws = FakeAws({"filter_log_events": [{"events": [event(5, late), event(9, other)]}]})
+    got = report.ingest_error_lines(
+        aws,  # type: ignore[arg-type]
+        log_group="g",
+        since=NOW - timedelta(hours=24),
+        now=NOW,
+        level="WARNING",
+        contains="late document",
+    )
+    assert got.total == 1
+    assert aws.paginators["filter_log_events"].kwargs["filterPattern"] == (
+        '{ $.level = "WARNING" && $.message = "*late document*" }'
+    )
+    r = report.DailyReport(now=NOW, coverage=[], thresholds={}, late=got)
+    assert "documents ERCOT listed late and we took, 24 h: 1" in r.kpis()
+    assert "LATE DOCUMENTS, last 24 h (UTC): 1" in report.render_email(r)
+    assert not r.problems()

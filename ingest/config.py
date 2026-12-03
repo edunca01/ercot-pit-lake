@@ -132,6 +132,9 @@ class Product(_Strict):
     schedule: str
     date_params: tuple[str, str]
     initial_lookback_hours: int = Field(gt=0)
+    # A scheduled run lists this far behind the watermark and takes the postings the lake lacks:
+    # ERCOT sometimes lists a posting only after a later-stamped one was ingested.
+    lookback_min: int = Field(default=60, ge=0)
     # Newest posting older than this (minutes) = stale: counted into StaleProducts, which alarms.
     stale_after_min: int = Field(gt=0)
     # First interval (posting hour for hourly reports) the lake is expected to hold; earlier

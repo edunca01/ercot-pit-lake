@@ -356,14 +356,24 @@ class ErrorLines:
     shown: list[tuple[datetime, str]]  # the newest ERROR_LINES, oldest first
 
 
-def ingest_error_lines(
-    logs: CloudWatchLogsClient, *, log_group: str, since: datetime, now: datetime
+def ingest_error_lines(  # noqa: PLR0913  (keyword-only filters)
+    logs: CloudWatchLogsClient,
+    *,
+    log_group: str,
+    since: datetime,
+    now: datetime,
+    level: str = "ERROR",
+    contains: str | None = None,
 ) -> ErrorLines:
-    """ERROR-level lines of the ingest log (JSON logs). This replaces a per-event alarm email."""
+    """Lines of the ingest log (JSON logs) at ``level``, by default ERROR: this replaces a
+    per-event alarm email. ``contains`` narrows to one kind of message."""
+    pattern = f'{{ $.level = "{level}"'
+    if contains:
+        pattern += f' && $.message = "*{contains}*"'
     found: list[tuple[datetime, str]] = []
     pages = logs.get_paginator("filter_log_events").paginate(
         logGroupName=log_group,
-        filterPattern='{ $.level = "ERROR" }',
+        filterPattern=pattern + " }",
         startTime=int(since.timestamp() * 1000),
         endTime=int(now.timestamp() * 1000),
     )
@@ -374,6 +384,8 @@ def ingest_error_lines(
                 text = str(json.loads(raw).get("message", raw))
             except json.JSONDecodeError:
                 text = raw
+            if contains and contains not in text:
+                continue
             at = datetime.fromtimestamp(event.get("timestamp", 0) / 1000, tz=UTC)
             found.append((at, " ".join(text.split())[:240]))
     found.sort(key=lambda e: e[0])
@@ -394,6 +406,9 @@ class DailyReport:
     alarming: list[str] | None = None
     ingest: IngestStats | None = None
     errors: ErrorLines | None = None
+    # Documents ingested behind the watermark (ERCOT listed them late); healed, so a KPI and a
+    # section of the email, not a problem.
+    late: ErrorLines | None = None
 
     def problems(self) -> list[str]:
         """What someone has to do something about. Empty on a healthy day."""
@@ -422,6 +437,8 @@ class DailyReport:
         if self.transitions is not None:
             fired = sum(1 for t in self.transitions if t.new == "ALARM")
             out.append(f"alarms fired, 24 h: {fired}")
+        if self.late is not None:
+            out.append(f"documents ERCOT listed late and we took, 24 h: {self.late.total}")
         if self.ingest is not None:
             i = self.ingest
             out.append(
@@ -485,6 +502,14 @@ def build(
         ingest=ingest_stats(cfg, aws.cloudwatch, targets, since=since, now=now),
         errors=ingest_error_lines(
             aws.logs, log_group=targets.ingest_log_group, since=since, now=now
+        ),
+        late=ingest_error_lines(
+            aws.logs,
+            log_group=targets.ingest_log_group,
+            since=since,
+            now=now,
+            level="WARNING",
+            contains="late document",
         ),
     )
 
@@ -550,6 +575,11 @@ def render_email(report: DailyReport) -> str:
         if e.total > len(e.shown):
             lines.append(f"  (newest {len(e.shown)} shown)")
         lines += [f"  {at:%Y-%m-%d %H:%M:%S}  {text}" for at, text in e.shown]
+        lines.append("")
+
+    if report.late is not None and report.late.total:
+        lines.append(f"LATE DOCUMENTS, last 24 h (UTC): {report.late.total}")
+        lines += [f"  {at:%Y-%m-%d %H:%M:%S}  {text}" for at, text in report.late.shown]
         lines.append("")
 
     if report.ingest is not None:
