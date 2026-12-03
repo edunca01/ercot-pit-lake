@@ -66,6 +66,17 @@ class RunSummary:
     # Documents ingested although they were stamped at or before the watermark: ERCOT listed
     # them only after a later posting had been taken (see ``resolve_window``).
     late_docs: int = 0
+    # Late documents whose download or ingest failed this run (logged as ERROR, retried by the
+    # next run while they are inside the lookback); they never stop the documents after them.
+    late_failed: int = 0
+
+    def take(self, res: DocResult) -> None:
+        self.docs += 1
+        self.rows_written += res.rows
+        self.partitions |= res.partitions
+        latest = res.latest_interval_start
+        if latest and (self.latest_interval_start is None or latest > self.latest_interval_start):
+            self.latest_interval_start = latest
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -87,6 +98,7 @@ class RunSummary:
             "error": self.error,
             "deferred": self.deferred,
             "late_docs": self.late_docs,
+            "late_failed": self.late_failed,
         }
 
 
@@ -248,18 +260,25 @@ class DocResult:
     latest_interval_start: datetime | None
 
 
-def ingest_doc(
+def ingest_doc(  # noqa: PLR0913  (keyword-only knobs)
     product: Product,
     lake: Lake,
     doc: Doc,
     *,
     ingested_at: datetime,
     delivery_range: tuple[date, date] | None = None,
+    raw_last: bool = False,
 ) -> DocResult:
     """Raw -> curated for one posting. ``delivery_range`` keeps only those delivery days
-    (used with cumulative history workbooks so earlier days keep their original postings)."""
+    (used with cumulative history workbooks so earlier days keep their original postings).
+
+    ``raw_last`` is for a late document (behind the watermark): its raw object is what marks it
+    as taken, so it lands only after every curated write succeeded. A failure, or a kill between
+    the two, then leaves no raw object and the next run tries again."""
     blob = doc.load()
-    lake.write_bytes(raw_key(product.key, doc.posted_at), blob)  # raw lands before parsing
+    raw = raw_key(product.key, doc.posted_at)
+    if not raw_last:
+        lake.write_bytes(raw, blob)  # raw lands before parsing
 
     spec = TransformSpec.for_product(product)
     rows, partitions, latest = 0, set(), None
@@ -282,6 +301,8 @@ def ingest_doc(
             rows += part.num_rows
         m: datetime = pc.max(table.column("interval_start")).as_py()
         latest = m if latest is None else max(latest, m)
+    if raw_last:
+        lake.write_bytes(raw, blob)
     return DocResult(rows, partitions, latest)
 
 
@@ -306,7 +327,12 @@ class Run:
 
 class _RawPresence:
     """Which raw postings the lake holds, from one listing per posting date (a posting's raw
-    key carries its CT date). Strongly consistent on S3; one LIST call covers a whole day."""
+    key carries its CT date). Strongly consistent on S3; one LIST call covers a whole day.
+
+    The listing is made lazily, at the first document behind the watermark. The lookback window
+    holds the newest posting already taken, so in practice every scheduled run of a product that
+    posted within the lookback makes it: one S3 LIST per product per run (two when the window
+    crosses CT midnight), whether or not a late document turns up."""
 
     def __init__(self, lake: Lake, product: str) -> None:
         self._lake, self._product = lake, product
@@ -318,6 +344,29 @@ class _RawPresence:
         if prefix not in self._by_prefix:
             self._by_prefix[prefix] = set(self._lake.list_keys(prefix))
         return key in self._by_prefix[prefix]
+
+
+def _log_late_failure(product: str, doc: Doc, exc: Exception) -> None:
+    log.error(
+        "%s: late document %s posted=%s failed (%s: %s); trying again next run",
+        product,
+        doc.name,
+        doc.posted_at.isoformat(),
+        type(exc).__name__,
+        exc,
+    )
+
+
+def _log_late_doc(product: str, doc: Doc, mark: datetime | None) -> None:
+    behind = (now_utc() - doc.posted_at).total_seconds() / 60
+    log.warning(
+        "%s: late document %s posted=%s, %.0f min late; ingested behind the watermark %s",
+        product,
+        doc.name,
+        doc.posted_at.isoformat(),
+        behind,
+        mark.isoformat() if mark else None,
+    )
 
 
 def run_product(run: Run) -> RunSummary:
@@ -340,7 +389,10 @@ def run_product(run: Run) -> RunSummary:
         for doc in run.docs:
             late = presence is not None and mark is not None and doc.posted_at <= mark
             if late and presence is not None and presence.has(doc.posted_at):
-                continue  # in the lake already: raw lands first, curated follows
+                # Presence is decided by the raw object, not the curated one: compaction
+                # replaces part files, so a curated key can vanish for a document that is in.
+                # A late document's raw lands last (see ``ingest_doc``), so present means done.
+                continue
             try:
                 res = ingest_doc(
                     product,
@@ -348,8 +400,17 @@ def run_product(run: Run) -> RunSummary:
                     doc,
                     ingested_at=now_utc(),
                     delivery_range=run.delivery_range,
+                    raw_last=late,
                 )
-            except DocumentNotReadyError as exc:
+            except Exception as exc:
+                if late and not isinstance(exc, DocumentNotReadyError):
+                    # Nothing waits on a late document and main cannot stall on one: count it,
+                    # name it, go on to the newer ones. It is in every lookback until it works.
+                    summary.late_failed += 1
+                    _log_late_failure(product.key, doc, exc)
+                    continue
+                if not isinstance(exc, DocumentNotReadyError):
+                    raise
                 if late:
                     # Behind the watermark nothing waits on it; a later run retries while the
                     # posting is inside the lookback.
@@ -360,28 +421,12 @@ def run_product(run: Run) -> RunSummary:
                 summary.deferred = doc.name
                 log.warning("%s: %s; deferring to the next run", product.key, exc)
                 break
-            summary.docs += 1
-            summary.rows_written += res.rows
-            summary.partitions |= res.partitions
+            summary.take(res)
             if not late:
                 summary.last_posted_at = doc.posted_at
-            latest = res.latest_interval_start
-            if latest and (
-                summary.latest_interval_start is None or latest > summary.latest_interval_start
-            ):
-                summary.latest_interval_start = latest
             if late:
                 summary.late_docs += 1
-                behind = (now_utc() - doc.posted_at).total_seconds() / 60
-                log.warning(
-                    "%s: late document %s posted=%s, %.0f min late; ingested behind the "
-                    "watermark %s",
-                    product.key,
-                    doc.name,
-                    doc.posted_at.isoformat(),
-                    behind,
-                    mark.isoformat() if mark else None,
-                )
+                _log_late_doc(product.key, doc, mark)
             elif run.update_watermark:
                 # never backwards: the watermark is the greatest posting stamp ingested
                 newest = max(doc.posted_at, wm.last_posted_at or doc.posted_at)

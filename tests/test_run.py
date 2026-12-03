@@ -426,3 +426,93 @@ def test_watermark_never_moves_back_on_an_explicit_older_window(env: Env) -> Non
         Window(T0, new),
     )
     assert state.get(product.key).last_posted_at == new
+
+
+# -- a late document that fails ------------------------------------------------------------------
+
+
+def _raw_keys(lake: Lake) -> list[str]:
+    return lake.list_keys("raw/np6-905-cd")
+
+
+def _to_the_late_one(e: Env, ercot: _Ercot, posts: list[datetime]) -> None:
+    _scheduled(e, ercot, posts[0] + timedelta(minutes=3))
+    _scheduled(e, ercot, posts[2] + timedelta(minutes=3))  # the second is not listed yet
+
+
+def test_a_late_document_whose_curated_write_fails_is_retried_by_the_next_run(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    e, ercot, posts = _late_env(env)
+    product, lake, state = e
+    _to_the_late_one(e, ercot, posts)
+    raw_before = _raw_keys(lake)
+
+    real, calls = lake.write_table, []
+
+    def flaky(key: str, table: object) -> None:
+        calls.append(key)
+        if len(calls) == 1:
+            msg = "curated write failed"
+            raise OSError(msg)
+        real(key, table)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(lake, "write_table", flaky)
+    s = _scheduled(e, ercot, posts[2] + timedelta(minutes=7))
+    assert (s.docs, s.late_docs, s.late_failed, s.status) == (0, 0, 1, "ok")  # type: ignore[attr-defined]
+    assert _raw_keys(lake) == raw_before  # the failed attempt left no raw object behind
+
+    s = _scheduled(e, ercot, posts[2] + timedelta(minutes=8))
+    assert (s.docs, s.late_docs, s.late_failed) == (1, 1, 0)  # type: ignore[attr-defined]
+    assert len(_raw_keys(lake)) == len(raw_before) + 1
+    assert len(lake.list_keys("curated/np6-905-cd")) == 3
+    assert state.get(product.key).last_posted_at == posts[2]
+
+
+def test_a_late_document_that_cannot_be_downloaded_does_not_stop_a_newer_one(env: Env) -> None:
+    e, ercot, posts = _late_env(env)
+    product, lake, state = e
+    _to_the_late_one(e, ercot, posts)
+
+    def broken() -> bytes:
+        msg = "boom"
+        raise RuntimeError(msg)
+
+    ercot.docs = [
+        (seen, Doc(d.posted_at, d.name, broken)) if d.posted_at == posts[1] else (seen, d)
+        for seen, d in ercot.docs
+    ]
+    newer = posts[2] + timedelta(minutes=15)
+    ercot.add(newer, posts[2] + timedelta(minutes=16), "09/04/2026,12,4,HB_NORTH,HU,1.0,N\n")
+    s = _scheduled(e, ercot, newer + timedelta(minutes=3))
+    assert (s.docs, s.late_failed, s.status) == (1, 1, "ok")  # type: ignore[attr-defined]
+    assert s.last_posted_at == newer  # type: ignore[attr-defined]
+    assert state.get(product.key).last_posted_at == newer
+    assert lake.read_json(manifest_key(product.key))["last_posted_at"] == newer.isoformat()
+
+
+def test_a_late_document_that_always_fails_logs_an_error_each_run_and_the_manifest_stays_fresh(
+    env: Env, caplog: pytest.LogCaptureFixture
+) -> None:
+    e, ercot, posts = _late_env(env)
+    product, lake, _ = e
+    _to_the_late_one(e, ercot, posts)
+
+    def broken() -> bytes:
+        msg = "boom"
+        raise RuntimeError(msg)
+
+    ercot.docs = [
+        (seen, Doc(d.posted_at, d.name, broken)) if d.posted_at == posts[1] else (seen, d)
+        for seen, d in ercot.docs
+    ]
+    for minute in (7, 8):
+        caplog.clear()
+        with caplog.at_level("ERROR", logger="ingest.run"):
+            s = _scheduled(e, ercot, posts[2] + timedelta(minutes=minute))
+        assert s.late_failed == 1  # type: ignore[attr-defined]
+        msg = next(r.getMessage() for r in caplog.records if r.levelname == "ERROR")
+        assert product.key in msg and posts[1].isoformat() in msg and "boom" in msg
+        manifest = lake.read_json(manifest_key(product.key))
+        assert manifest["late_failed"] == 1
+        assert manifest["started_at"] == s.started_at.isoformat()  # type: ignore[attr-defined]

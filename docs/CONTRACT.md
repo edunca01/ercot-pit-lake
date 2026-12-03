@@ -114,7 +114,7 @@ found nothing new.
 | `latest_interval_start` | ISO 8601 UTC \| null | newest delivery interval in the lake |
 | `partitions` | string[] | `date=` partitions the last productive run wrote |
 | `schema_version` | int | curated schema version the pipeline writes now |
-| `started_at`, `duration_s`, `docs`, `rows_written`, `late_docs`, `status` | | last run, informational |
+| `started_at`, `duration_s`, `docs`, `rows_written`, `late_docs`, `late_failed`, `status` | | last run, informational |
 
 Other fields may appear; consumers must ignore unknown fields.
 
@@ -177,6 +177,13 @@ QUALIFY row_number() OVER (PARTITION BY <business key> ORDER BY posted_at DESC) 
   `ingested_at`: such a cut is knowledge-time correct for ERCOT, but a replay of what *this
   system* had must also cut on `ingested_at`. The row replaces nothing: the interval it
   fills was absent before.
+- What a late document is depends on the product. For a report with vintages (a forecast
+  posted repeatedly for the same intervals) it adds an *older* vintage: between its `posted_at`
+  and the next posting's, a read cut on `posted_at` returns this vintage where it would
+  otherwise have returned the one before, so point-in-time reads in that span change once the
+  row is in. For prices it fills an interval that was absent. A late document is taken on a
+  later run if the first attempt failed; the run summary and the manifest count the ones taken
+  (`late_docs`) and the ones that failed (`late_failed`).
 - List files per delivery day. A `date=*` glob over S3 lists the whole product prefix.
 
 ## 8. Cross-repository outputs (SSM Parameter Store)

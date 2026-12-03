@@ -13,7 +13,7 @@ Format: [Keep a Changelog](https://keepachangelog.com). Versioning: SemVer on th
   use `bucket` or neither are unchanged. `config.yaml` now documents the freshness cadence
   and what `stale_after_min` can sensibly be.
 - Each product has `lookback_min` (default 60). The daily report shows the count of documents
-  taken late over the last 24 hours, and the run summary and manifest carry `late_docs`.
+  taken late over the last 24 hours, and the run summary and manifest carry `late_docs` and `late_failed`.
 
 ### Changed
 - The seven-day load forecast, wind and solar reports (`np3-565-cd`, `np4-732-cd`,
@@ -26,7 +26,9 @@ Format: [Keep a Changelog](https://keepachangelog.com). Versioning: SemVer on th
   for good, leaving one interval absent for every settlement point. A scheduled run now lists
   `lookback_min` before the watermark and ingests every document whose raw object is absent
   (one listing of the day's raw prefix per run), logs a warning for each such late document,
-  and never moves the watermark back. `docs/CONTRACT.md` §7 says what such rows look like to a
+  and never moves the watermark back. A late document's raw object is written after its curated
+  rows, so a failed attempt is retried by the next run, and a late document that fails is logged
+  and counted without holding back newer ones. `docs/CONTRACT.md` §7 says what such rows look like to a
   reader.
 - The solar production report (`np4-737-cd`) labels the spring-forward hour (01:00 CST to
   03:00 CDT) hour ending 03:00, where the other hourly reports call it 02:00. Ingestion
