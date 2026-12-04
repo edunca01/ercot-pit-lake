@@ -107,9 +107,17 @@ def run_products(  # noqa: PLR0913  (a CLI/handler facade; the knobs are the CLI
         for p in products:
             window = resolve_window(p, state.get(p.key), now=now_utc(), explicit=explicit)
             live_docs = SOURCES[source](client, p, window)
-            summaries.append(
-                _safe(Run(p, lake, state, live_docs, window, not backfill, delivery_range))
+            run = Run(
+                p,
+                lake,
+                state,
+                live_docs,
+                window,
+                not backfill,
+                delivery_range,
+                skip_present_behind_watermark=live,
             )
+            summaries.append(_safe(run))
     return summaries
 
 

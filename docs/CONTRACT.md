@@ -110,11 +110,11 @@ found nothing new.
 | field | type | meaning |
 |---|---|---|
 | `product` | string | product key |
-| `last_posted_at` | ISO 8601 UTC \| null | newest posting in the lake |
+| `last_posted_at` | ISO 8601 UTC \| null | newest posting in the lake; a document ingested late (§7) does not move it back |
 | `latest_interval_start` | ISO 8601 UTC \| null | newest delivery interval in the lake |
 | `partitions` | string[] | `date=` partitions the last productive run wrote |
 | `schema_version` | int | curated schema version the pipeline writes now |
-| `started_at`, `duration_s`, `docs`, `rows_written`, `status` | | last run, informational |
+| `started_at`, `duration_s`, `docs`, `rows_written`, `late_docs`, `late_failed`, `status` | | last run, informational |
 
 Other fields may appear; consumers must ignore unknown fields.
 
@@ -168,6 +168,22 @@ QUALIFY row_number() OVER (PARTITION BY <business key> ORDER BY posted_at DESC) 
 - `ingested_at` is the second clock. A replay that needs "what *this system* had at T" filters
   on `ingested_at <= T` as well (a system-time cut). `posted_at` is the knowledge-time cut.
   Backfilled rows have `ingested_at` much later than `posted_at`.
+- A live run can also ingest a document late. ERCOT usually lists a posting 3 to 4 minutes
+  after its `posted_at`, occasionally much later; each scheduled run lists the hour before
+  the newest posting it holds and takes any document the lake lacks. Such a row keeps ERCOT's
+  `posted_at` and carries the real `ingested_at`, up to that hour (the lookback, 60 minutes
+  by default) after a later posting was already in the lake. A consumer that cuts on
+  `posted_at` alone sees the row from `posted_at` on, although the lake did not hold it until
+  `ingested_at`: such a cut is knowledge-time correct for ERCOT, but a replay of what *this
+  system* had must also cut on `ingested_at`. The row replaces nothing: the interval it
+  fills was absent before.
+- What a late document is depends on the product. For a report with vintages (a forecast
+  posted repeatedly for the same intervals) it adds an *older* vintage: between its `posted_at`
+  and the next posting's, a read cut on `posted_at` returns this vintage where it would
+  otherwise have returned the one before, so point-in-time reads in that span change once the
+  row is in. For prices it fills an interval that was absent. A late document is taken on a
+  later run if the first attempt failed; the run summary and the manifest count the ones taken
+  (`late_docs`) and the ones that failed (`late_failed`).
 - List files per delivery day. A `date=*` glob over S3 lists the whole product prefix.
 
 ## 8. Cross-repository outputs (SSM Parameter Store)
