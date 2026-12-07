@@ -279,3 +279,29 @@ def test_series_tables_need_series_and_prefixes_are_spp_only() -> None:
             table="series",
             transform=_decl(series={"price_mwh": "x:price"}, keep_point_prefixes=["HB_"]),
         )
+
+
+def test_the_committed_extra_entries_validate(cfg: Settings) -> None:
+    """Every watch and section of the committed config names a bucket by parameter or not at
+    all, never both, and a watch's limit is long enough not to flap (5-minute check)."""
+    for w in cfg.extra_watches:
+        assert w.bucket is None or w.bucket_parameter is None, w.name
+        assert w.stale_after_min > 5, w.name
+        assert w.key.endswith(".json"), w.name
+    for s in cfg.report_sections:
+        assert s.bucket is None or s.bucket_parameter is None, s.title
+    assert len({w.name for w in cfg.extra_watches}) == len(cfg.extra_watches)
+
+
+def test_the_paper_battery_heartbeat_is_watched_by_parameter(cfg: Settings) -> None:
+    (watch,) = [w for w in cfg.extra_watches if w.name == "paper-battery-heartbeat"]
+    assert (watch.key, watch.field, watch.stale_after_min) == (
+        "manifests/paper/latest.json",
+        "run_at",
+        1800,
+    )
+    assert watch.bucket is None
+    assert watch.bucket_parameter == "/ercot-bess-dispatch/bucket"
+    # unresolved (no WATCH_BUCKETS) it must raise, never fall back to the lake's own bucket
+    with pytest.raises(ValueError, match="not resolved"):
+        watch.resolved_bucket()

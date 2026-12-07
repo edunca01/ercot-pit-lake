@@ -14,6 +14,7 @@ Format: [Keep a Changelog](https://keepachangelog.com). Versioning: SemVer on th
   and what `stale_after_min` can sensibly be.
 - Each product has `lookback_min` (default 60). The daily report shows the count of documents
   taken late over the last 24 hours, and the run summary and manifest carry `late_docs` and `late_failed`.
+- `config.yaml` watches the paper battery's heartbeat (`paper-battery-heartbeat`: `manifests/paper/latest.json`, field `run_at`, stale after 1800 minutes) by `bucket_parameter`.
 
 ### Changed
 - The seven-day load forecast, wind and solar reports (`np3-565-cd`, `np4-732-cd`,
