@@ -36,6 +36,12 @@ class FakeCloudWatch:
 
 
 @pytest.fixture
+def cfg(cfg: Settings) -> Settings:
+    """The products alone: the committed config's own watches are tested in test_config."""
+    return cfg.model_copy(update={"extra_watches": []})
+
+
+@pytest.fixture
 def lake(tmp_path: Path) -> Lake:
     return Lake(LakeConfig(root=str(tmp_path / "lake")))
 
