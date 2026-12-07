@@ -55,9 +55,9 @@ state:
 # margin: for an object rewritten every 15 minutes, 40 is sound and 20 is not.
 #
 # The paper battery's heartbeat: written twice a day, at the end of each run, and left untouched
-# by a failed run, so a missing run shows as age. 1800 minutes (30 hours) leaves the gap between
-# two runs (up to 12 hours) plus a missed run's margin; the alarm follows about 15 to 20 minutes
-# after that.
+# by a failed run, so a missing run shows as age. The longest normal gap is 18 hours (runs at
+# 02:00 and 08:00 Central), 24 hours with one missed run; 1800 minutes (30 hours) lets one missed
+# run pass and alarms on the second. The alarm follows about 15 to 20 minutes after that.
 extra_watches:
   - name: paper-battery-heartbeat
     key: manifests/paper/latest.json
