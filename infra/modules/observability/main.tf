@@ -1,9 +1,13 @@
 # Observability layer, kept inside CloudWatch's free tier (10 alarms, 10 custom metrics): a
-# freshness Lambda that turns manifests and heartbeats into metrics, TWO alarms, and a daily
+# freshness Lambda that turns manifests and heartbeats into metrics, its alarms, and a daily
 # report. Both channels are optional, so a copy of this project can deploy with neither.
 #
-#   actions topic -> Slack   the two alarms (something in AWS needs a person) + the short report
-#   alerts topic  -> email   the same two alarms + the full daily report, which carries the
+# Alarms are per owner, not per product: one for the lake's data, one for the daily report, and
+# one per watched heartbeat (a `watches` entry) on that watch's existing FreshnessMinutes
+# series. Never an alarm, or a custom metric, per product.
+#
+#   actions topic -> Slack   the alarms (something in AWS needs a person) + the short report
+#   alerts topic  -> email   the same alarms + the full daily report, which carries the
 #                            trace (ingest ERROR lines, alarm transitions) that would otherwise
 #                            need an alarm per event
 
@@ -376,9 +380,9 @@ resource "aws_scheduler_schedule" "daily_report" {
   }
 }
 
-# -- Alarms: exactly two ------------------------------------------------------------------------
-# Both mean "someone has to look at AWS". Everything else (a failed run the next run retried,
-# ERCOT running late for a while) is in the daily email. Thresholds live in config.yaml and the
+# -- Alarms: the lake's two, and one per watch ----------------------------------------------------
+# Each means "someone has to look". Everything else (a failed run the next run retried, ERCOT
+# running late for a while) is in the daily email. Thresholds live in config.yaml and the
 # freshness Lambda does the comparing, so every product shares one metric and one alarm.
 
 # Data is going stale, or is not being measured. Three consecutive 5-minute checks; missing
@@ -412,6 +416,29 @@ resource "aws_cloudwatch_metric_alarm" "report_failed" {
   threshold           = 0
   comparison_operator = "GreaterThanThreshold"
   treat_missing_data  = "notBreaching"
+  alarm_actions       = local.notify
+  ok_actions          = local.notify_ok
+}
+
+# One per watched heartbeat, on its own FreshnessMinutes series (dimension `watch`): a stale
+# watch is its owner's to look at, so it never moves the lake's StaleProducts. The checker emits
+# no datapoint for a missing or unreadable object, so missing data breaching is the signal for
+# those; 3 of 3 five-minute periods rides out one or two refused checks. No new metric.
+resource "aws_cloudwatch_metric_alarm" "watch_stale" {
+  for_each = var.watches
+
+  alarm_name          = "${var.alarm_prefix}-watch-${each.key}-stale"
+  alarm_description   = "Not a lake failure. Owner: ${each.value.owner}. ${each.value.key} field ${each.value.field} is older than ${each.value.limit} min, missing or unreadable. If ${aws_cloudwatch_metric_alarm.data_stale.alarm_name} fired too, the checker itself stopped."
+  namespace           = local.namespace
+  metric_name         = "FreshnessMinutes"
+  dimensions          = { watch = each.key }
+  statistic           = "Maximum"
+  period              = 300
+  evaluation_periods  = 3
+  datapoints_to_alarm = 3
+  threshold           = each.value.limit
+  comparison_operator = "GreaterThanThreshold"
+  treat_missing_data  = "breaching"
   alarm_actions       = local.notify
   ok_actions          = local.notify_ok
 }

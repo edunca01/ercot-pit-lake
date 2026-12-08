@@ -52,6 +52,111 @@ run "no_channels" {
     condition     = aws_cloudwatch_metric_alarm.data_stale.treat_missing_data == "breaching"
     error_message = "a freshness Lambda that stops publishing must fire the alarm"
   }
+
+  assert {
+    condition     = length(aws_cloudwatch_metric_alarm.watch_stale) == 0 && length(output.alarm_names) == 2
+    error_message = "no watches, no watch alarms: the lake's two alarms only"
+  }
+
+  assert {
+    condition = (
+      aws_cloudwatch_metric_alarm.data_stale.alarm_name == "ercot-data-stale"
+      && aws_cloudwatch_metric_alarm.data_stale.namespace == "ErcotIngest"
+      && aws_cloudwatch_metric_alarm.data_stale.metric_name == "StaleProducts"
+      && aws_cloudwatch_metric_alarm.data_stale.statistic == "Maximum"
+      && aws_cloudwatch_metric_alarm.data_stale.period == 300
+      && aws_cloudwatch_metric_alarm.data_stale.evaluation_periods == 3
+      && aws_cloudwatch_metric_alarm.data_stale.datapoints_to_alarm == 3
+      && aws_cloudwatch_metric_alarm.data_stale.threshold == 0
+      && aws_cloudwatch_metric_alarm.data_stale.comparison_operator == "GreaterThanThreshold"
+      && toset(aws_cloudwatch_metric_alarm.data_stale.alarm_actions) == toset([aws_sns_topic.alerts.arn, aws_sns_topic.actions.arn])
+      && toset(aws_cloudwatch_metric_alarm.data_stale.ok_actions) == toset([aws_sns_topic.alerts.arn, aws_sns_topic.actions.arn])
+      && startswith(aws_cloudwatch_metric_alarm.data_stale.alarm_description, "At least one product or heartbeat is past its stale_after_min")
+    )
+    error_message = "the data alarm is as it was before watches had alarms"
+  }
+
+  assert {
+    condition = (
+      aws_cloudwatch_metric_alarm.report_failed.alarm_name == "ercot-daily-report-invocation-errors"
+      && aws_cloudwatch_metric_alarm.report_failed.namespace == "AWS/Lambda"
+      && aws_cloudwatch_metric_alarm.report_failed.metric_name == "Errors"
+      && aws_cloudwatch_metric_alarm.report_failed.dimensions == tomap({ FunctionName = "ercot-daily-report" })
+      && aws_cloudwatch_metric_alarm.report_failed.statistic == "Sum"
+      && aws_cloudwatch_metric_alarm.report_failed.period == 900
+      && aws_cloudwatch_metric_alarm.report_failed.evaluation_periods == 1
+      && aws_cloudwatch_metric_alarm.report_failed.threshold == 0
+      && aws_cloudwatch_metric_alarm.report_failed.treat_missing_data == "notBreaching"
+      && toset(aws_cloudwatch_metric_alarm.report_failed.alarm_actions) == toset([aws_sns_topic.alerts.arn, aws_sns_topic.actions.arn])
+      && toset(aws_cloudwatch_metric_alarm.report_failed.ok_actions) == toset([aws_sns_topic.alerts.arn, aws_sns_topic.actions.arn])
+    )
+    error_message = "the report alarm is as it was before watches had alarms"
+  }
+}
+
+run "one_alarm_per_watch" {
+  command = apply
+
+  module {
+    source = "../modules/observability"
+  }
+
+  variables {
+    slack_recoveries = false
+    watches = {
+      "battery-paper-run" = { limit = 1800, owner = "ercot-bess-dispatch", key = "manifests/paper/latest.json", field = "run_at" }
+      "other-run"         = { limit = 40, owner = "another-repo", key = "status.json", field = "checked_at" }
+    }
+  }
+
+  assert {
+    condition     = length(aws_cloudwatch_metric_alarm.watch_stale) == 2
+    error_message = "one alarm per watch"
+  }
+
+  assert {
+    condition = (
+      aws_cloudwatch_metric_alarm.watch_stale["battery-paper-run"].alarm_name == "ercot-watch-battery-paper-run-stale"
+      && aws_cloudwatch_metric_alarm.watch_stale["battery-paper-run"].namespace == "ErcotIngest"
+      && aws_cloudwatch_metric_alarm.watch_stale["battery-paper-run"].metric_name == "FreshnessMinutes"
+      && aws_cloudwatch_metric_alarm.watch_stale["battery-paper-run"].dimensions == tomap({ watch = "battery-paper-run" })
+      && aws_cloudwatch_metric_alarm.watch_stale["battery-paper-run"].statistic == "Maximum"
+      && aws_cloudwatch_metric_alarm.watch_stale["battery-paper-run"].threshold == 1800
+      && aws_cloudwatch_metric_alarm.watch_stale["battery-paper-run"].comparison_operator == "GreaterThanThreshold"
+      && aws_cloudwatch_metric_alarm.watch_stale["battery-paper-run"].period == 300
+      && aws_cloudwatch_metric_alarm.watch_stale["battery-paper-run"].evaluation_periods == 3
+      && aws_cloudwatch_metric_alarm.watch_stale["battery-paper-run"].datapoints_to_alarm == 3
+      && aws_cloudwatch_metric_alarm.watch_stale["battery-paper-run"].treat_missing_data == "breaching"
+    )
+    error_message = "a watch alarm is on its own FreshnessMinutes series, at its limit, 3 of 3, missing data breaching"
+  }
+
+  assert {
+    condition = (
+      aws_cloudwatch_metric_alarm.watch_stale["battery-paper-run"].alarm_description == "Not a lake failure. Owner: ercot-bess-dispatch. manifests/paper/latest.json field run_at is older than 1800 min, missing or unreadable. If ercot-data-stale fired too, the checker itself stopped."
+      && aws_cloudwatch_metric_alarm.watch_stale["other-run"].threshold == 40
+      && aws_cloudwatch_metric_alarm.watch_stale["other-run"].dimensions == tomap({ watch = "other-run" })
+    )
+    error_message = "the description names the owner, the object and the limit"
+  }
+
+  assert {
+    condition = (
+      aws_cloudwatch_metric_alarm.watch_stale["other-run"].alarm_actions == aws_cloudwatch_metric_alarm.data_stale.alarm_actions
+      && aws_cloudwatch_metric_alarm.watch_stale["other-run"].ok_actions == aws_cloudwatch_metric_alarm.data_stale.ok_actions
+    )
+    error_message = "a watch alarm notifies exactly where the data alarm does, recoveries included"
+  }
+
+  assert {
+    condition = output.alarm_names == [
+      "ercot-data-stale",
+      "ercot-daily-report-invocation-errors",
+      "ercot-watch-battery-paper-run-stale",
+      "ercot-watch-other-run-stale",
+    ]
+    error_message = "the alarm names list the watches after the lake's two, in name order"
+  }
 }
 
 run "both_channels_and_extra_objects" {

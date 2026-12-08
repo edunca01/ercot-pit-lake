@@ -1,0 +1,20 @@
+# A watch on another bucket without an owner: the plan must fail.
+products:
+  a-product:
+    schedule: "cron(*/5 * * * ? *)"
+
+extra_watches:
+  - name: in-lake
+    key: status/heartbeat.json
+    field: last_run
+    stale_after_min: 30
+  - name: elsewhere
+    key: status/other.json
+    field: at
+    stale_after_min: 60
+    bucket: other-bucket
+  - name: by-parameter
+    key: manifests/x/latest.json
+    field: at
+    stale_after_min: 40
+    bucket_parameter: /example/consumer/bucket

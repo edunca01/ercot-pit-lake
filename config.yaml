@@ -32,11 +32,16 @@ state:
   dynamodb_table: ercot-ingest-state
 
 # Heartbeats of other systems that freshness watches alongside the products. Each is a JSON
-# object with an ISO timestamp field; stale or missing, it counts into StaleProducts.
-#   - name: my-consumer            # metric dimension and log label
+# object with an ISO timestamp field. Each watch has its own alarm, on its own FreshnessMinutes
+# series (named ercot-watch-<name>-stale); a stale, missing or unreadable watch never counts
+# into StaleProducts, which is the lake's own products only. Name a watch owner first, as
+# the name is the alarm e-mail's subject; renaming one later destroys and recreates its alarm.
+#   - name: my-consumer            # metric dimension, log label and alarm name
 #     key: status/my-consumer.json # relative to the lake root, or to the bucket below
 #     field: last_run              # ISO 8601 timestamp
-#     stale_after_min: 30          # see "Cadence" below
+#     stale_after_min: 30          # see "Cadence" below; also the alarm's threshold
+#     owner: my-repository         # who owns the object, named in the alarm; required with
+#                                  # `bucket` or `bucket_parameter`, else this lake
 #     bucket: other-bucket         # optional: another bucket, by name
 #     bucket_parameter: /my/param  # optional, instead of `bucket` (not both): the SSM parameter
 #                                  # holding that bucket's name, so this file never names it
@@ -59,7 +64,8 @@ state:
 # 02:00 and 08:00 Central), 24 hours with one missed run; 1800 minutes (30 hours) lets one missed
 # run pass and alarms on the second. The alarm follows about 15 to 20 minutes after that.
 extra_watches:
-  - name: paper-battery-heartbeat
+  - name: battery-paper-run
+    owner: ercot-bess-dispatch
     key: manifests/paper/latest.json
     field: run_at
     stale_after_min: 1800
@@ -69,7 +75,8 @@ extra_watches:
   # heartbeat ages. 1560 minutes (26 hours) lets the 09:00 issue be up to two hours late and
   # alarms when a whole day is skipped (the age then passes 26 hours at 11:00 the next day);
   # the alarm follows about 15 to 20 minutes after that.
-  - name: dam-forecast-hb-north
+  - name: forecaster-dam-published
+    owner: ercot-forecaster
     key: manifests/dam-hb-north/latest.json
     field: last_posted_at
     stale_after_min: 1560

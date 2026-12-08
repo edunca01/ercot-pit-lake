@@ -3,12 +3,16 @@
 Reads ``manifests/<product>/latest.json`` (written by every successful scheduled run) and each
 configured extra watch, then publishes one metric family:
 
-    StaleProducts       products whose newest posting is older than their ``stale_after_min``
-                        or that have no manifest at all, plus extra watches that are stale,
-                        unreadable or missing. The one data alarm watches this and treats
-                        missing data as breaching, so this check not running alarms too.
+    StaleProducts       the lake's own products whose newest posting is older than their
+                        ``stale_after_min`` or that have no manifest at all. Watches never
+                        count here: a consumer's heartbeat is not a lake failure. The lake's
+                        data alarm watches this and treats missing data as breaching, so this
+                        check not running alarms too.
     FreshnessMinutes    now - newest posting, per product (dimension ``product``) and per
-                        watch (dimension ``watch``). For the daily report and graphs.
+                        watch (dimension ``watch``), only when there is an age to report
+                        (never a placeholder for a missing object). For the daily report,
+                        graphs, and each watch's own alarm (one per ``extra_watches`` entry,
+                        on this series, missing data breaching).
 
 Thresholds live in config.yaml, not in an alarm per product: a handful of metrics stays in
 CloudWatch's free tier, and adding a product adds no alarm.
@@ -145,7 +149,7 @@ def metric_data(results: list[Freshness], *, now: datetime) -> list[dict[str, An
                     "Unit": "None",
                 }
             )
-    stale = sum(f.stale(now) for f in results)
+    stale = sum(f.stale(now) for f in results if f.kind == "product")
     data.append({"MetricName": "StaleProducts", "Timestamp": now, "Value": stale, "Unit": "Count"})
     return data
 
@@ -162,9 +166,12 @@ def publish(
     results = measure(cfg, lake, region=region)
     for f in results:
         log.info("%s %s: %s", f.kind, f.name, f.as_dict(when))
-    stale = [f.reason(when) for f in results if f.stale(when)]
+    # WARNING, not ERROR: the alarms are the notification.
+    stale = [f.reason(when) for f in results if f.kind == "product" and f.stale(when)]
     if stale:
-        # WARNING, not ERROR: the alarm on StaleProducts is the notification.
         log.warning("stale: %s", ", ".join(stale))
+    stale_watches = [f.reason(when) for f in results if f.kind == "watch" and f.stale(when)]
+    if stale_watches:
+        log.warning("stale watches: %s", ", ".join(stale_watches))
     cloudwatch.put_metric_data(Namespace=NAMESPACE, MetricData=metric_data(results, now=when))  # type: ignore[arg-type]
     return results

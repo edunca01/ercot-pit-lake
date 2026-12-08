@@ -15,6 +15,7 @@ extra_watches:
     field: at
     stale_after_min: 60
     bucket: other-bucket
+    owner: a-consumer
 
 report_sections:
   - title: Elsewhere

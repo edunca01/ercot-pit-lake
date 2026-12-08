@@ -294,7 +294,7 @@ def test_the_committed_extra_entries_validate(cfg: Settings) -> None:
 
 
 def test_the_paper_battery_heartbeat_is_watched_by_parameter(cfg: Settings) -> None:
-    (watch,) = [w for w in cfg.extra_watches if w.name == "paper-battery-heartbeat"]
+    (watch,) = [w for w in cfg.extra_watches if w.name == "battery-paper-run"]
     assert (watch.key, watch.field, watch.stale_after_min) == (
         "manifests/paper/latest.json",
         "run_at",
@@ -308,7 +308,7 @@ def test_the_paper_battery_heartbeat_is_watched_by_parameter(cfg: Settings) -> N
 
 
 def test_the_day_ahead_forecast_is_watched_and_reported_by_parameter(cfg: Settings) -> None:
-    (watch,) = [w for w in cfg.extra_watches if w.name == "dam-forecast-hb-north"]
+    (watch,) = [w for w in cfg.extra_watches if w.name == "forecaster-dam-published"]
     assert (watch.key, watch.field, watch.stale_after_min) == (
         "manifests/dam-hb-north/latest.json",
         "last_posted_at",
@@ -351,7 +351,7 @@ def test_the_day_ahead_forecast_files_fit_the_readers(tmp_path: Path, cfg: Setti
         },
     )
     (watch,) = [w.model_copy(update={"bucket_parameter": None}) for w in cfg.extra_watches
-                if w.name == "dam-forecast-hb-north"]  # fmt: skip
+                if w.name == "forecaster-dam-published"]  # fmt: skip
     got = freshness.measure_watch(lake, watch)
     assert got.problem is None
     assert got.minutes(now) == pytest.approx(179.8, abs=0.1)
