@@ -305,3 +305,62 @@ def test_the_paper_battery_heartbeat_is_watched_by_parameter(cfg: Settings) -> N
     # unresolved (no WATCH_BUCKETS) it must raise, never fall back to the lake's own bucket
     with pytest.raises(ValueError, match="not resolved"):
         watch.resolved_bucket()
+
+
+def test_the_day_ahead_forecast_is_watched_and_reported_by_parameter(cfg: Settings) -> None:
+    (watch,) = [w for w in cfg.extra_watches if w.name == "dam-forecast-hb-north"]
+    assert (watch.key, watch.field, watch.stale_after_min) == (
+        "manifests/dam-hb-north/latest.json",
+        "last_posted_at",
+        1560,
+    )
+    assert watch.bucket is None
+    assert watch.bucket_parameter == "/ercot-forecaster/bucket"
+    (section,) = [s for s in cfg.report_sections if s.key == "reports/dam-hb-north/daily.json"]
+    assert section.bucket is None
+    assert section.bucket_parameter == watch.bucket_parameter
+
+
+def test_the_day_ahead_forecast_files_fit_the_readers(tmp_path: Path, cfg: Settings) -> None:
+    """The files as the forecast writes them: the heartbeat's ISO stamp with an offset, and a
+    section whose ``kpis`` and ``problems`` are lists of strings and no ``lines``."""
+    from datetime import UTC, datetime
+
+    from ingest import freshness, report
+    from ingest.config import LakeConfig
+    from ingest.lake import Lake
+
+    lake = Lake(LakeConfig(root=str(tmp_path)))
+    now = datetime(2026, 12, 8, 18, 0, tzinfo=UTC)
+    lake.write_json(
+        "manifests/dam-hb-north/latest.json",
+        {
+            "product": "dam-hb-north",
+            "contract_version": "2.1.0",
+            "last_posted_at": "2026-12-08T15:00:12.345678+00:00",
+            "latest_origin": "2026-12-08T15:00:00+00:00",
+            "latest_delivery_date": "2026-12-09",
+        },
+    )
+    lake.write_json(
+        "reports/dam-hb-north/daily.json",
+        {
+            "generated_at": "2026-12-08T15:30:00+00:00",
+            "problems": ["dam-hb-north: no forecast issued for 2026-12-08"],
+            "kpis": ["dam-hb-north 2026-12-07: pinball 1.30"],
+        },
+    )
+    (watch,) = [w.model_copy(update={"bucket_parameter": None}) for w in cfg.extra_watches
+                if w.name == "dam-forecast-hb-north"]  # fmt: skip
+    got = freshness.measure_watch(lake, watch)
+    assert got.problem is None
+    assert got.minutes(now) == pytest.approx(179.8, abs=0.1)
+    assert not got.stale(now)
+    (spec,) = [s.model_copy(update={"bucket_parameter": None}) for s in cfg.report_sections
+               if s.key == "reports/dam-hb-north/daily.json"]  # fmt: skip
+    section = report.read_section(lake, spec)
+    assert section is not None
+    assert section.error is None
+    assert section.problems == ("dam-hb-north: no forecast issued for 2026-12-08",)
+    assert section.kpis == ("dam-hb-north 2026-12-07: pinball 1.30",)
+    assert section.lines == ()
