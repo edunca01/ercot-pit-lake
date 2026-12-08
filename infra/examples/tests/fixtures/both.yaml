@@ -10,3 +10,4 @@ extra_watches:
     stale_after_min: 30
     bucket: other-bucket
     bucket_parameter: /example/consumer/bucket
+    owner: a-consumer

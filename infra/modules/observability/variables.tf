@@ -61,6 +61,22 @@ variable "extra_bucket_names" {
   default     = {}
 }
 
+variable "watches" {
+  description = "One alarm per watched heartbeat (`extra_watches` in config.yaml), by watch name: the limit in minutes, the owning repository, and the object's key and JSON field for the description."
+  type = map(object({
+    limit = number
+    owner = string
+    key   = string
+    field = string
+  }))
+  default = {}
+
+  validation {
+    condition     = alltrue([for k, w in var.watches : can(regex("^[a-z0-9][a-z0-9-]*$", k)) && w.limit > 0 && can(regex("^[a-z0-9][a-z0-9-]*$", w.owner))])
+    error_message = "a watch is named in lower case, has a limit above zero minutes and names its owner."
+  }
+}
+
 variable "schedule_group" {
   type    = string
   default = "ercot"

@@ -30,8 +30,13 @@ run "defaults" {
   }
 
   assert {
-    condition     = output.alarm_names == ["ercot-data-stale", "ercot-daily-report-invocation-errors"]
-    error_message = "exactly two alarms"
+    condition = output.alarm_names == [
+      "ercot-data-stale",
+      "ercot-daily-report-invocation-errors",
+      "ercot-watch-battery-paper-run-stale",
+      "ercot-watch-forecaster-dam-published-stale",
+    ]
+    error_message = "the lake's two alarms, and one per watch in config.yaml"
   }
 
   assert {
@@ -160,6 +165,59 @@ run "both_bucket_forms_fail" {
   assert {
     condition     = local.extra_entry_errors == ["ambiguous: give bucket or bucket_parameter, not both"]
     error_message = "the ambiguous entry is named"
+  }
+
+  expect_failures = [data.aws_caller_identity.current]
+}
+
+run "watches_come_from_config" {
+  command = apply
+
+  variables {
+    config_path = "tests/fixtures/parameter.yaml"
+  }
+
+  override_data {
+    target = data.aws_ssm_parameter.extra_bucket["/example/consumer/bucket"]
+    values = {
+      value = "resolved-consumer-bucket"
+    }
+  }
+
+  assert {
+    condition = local.watches == {
+      "in-lake"      = { limit = 30, owner = "ercot-pit-lake", key = "status/heartbeat.json", field = "last_run" }
+      "by-parameter" = { limit = 40, owner = "a-consumer", key = "manifests/x/latest.json", field = "at" }
+    }
+    error_message = "one watch per entry, the owner defaulting to this lake on the lake's own bucket"
+  }
+
+  assert {
+    condition     = output.alarm_names == ["ercot-data-stale", "ercot-daily-report-invocation-errors", "ercot-watch-by-parameter-stale", "ercot-watch-in-lake-stale"]
+    error_message = "one alarm per watch, named from the watch"
+  }
+}
+
+run "a_watch_elsewhere_needs_an_owner" {
+  command = plan
+
+  variables {
+    config_path = "tests/fixtures/no-owner.yaml"
+  }
+
+  override_data {
+    target = data.aws_ssm_parameter.extra_bucket["/example/consumer/bucket"]
+    values = {
+      value = "resolved-consumer-bucket"
+    }
+  }
+
+  assert {
+    condition = local.extra_entry_errors == [
+      "elsewhere: owner is required for a watch outside the lake's bucket",
+      "by-parameter: owner is required for a watch outside the lake's bucket",
+    ]
+    error_message = "each watch outside the lake's bucket without an owner is named"
   }
 
   expect_failures = [data.aws_caller_identity.current]

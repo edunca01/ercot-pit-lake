@@ -159,6 +159,7 @@ class Product(_Strict):
 
 
 WATCH_BUCKETS_ENV = "WATCH_BUCKETS"
+LAKE_OWNER = "ercot-pit-lake"
 
 
 def _one_bucket_source(bucket: str | None, bucket_parameter: str | None) -> None:
@@ -187,7 +188,8 @@ def resolve_bucket(bucket: str | None, bucket_parameter: str | None) -> str | No
 
 class ExtraWatch(_Strict):
     """Something outside this pipeline whose heartbeat freshness also watches: a JSON object
-    holding an ISO timestamp. Stale or missing, it counts into StaleProducts like a product.
+    holding an ISO timestamp. Stale, missing or unreadable, it fires its own alarm (one per
+    watch, on its FreshnessMinutes series) and never counts into StaleProducts.
     The pipeline knows only the object's location, never what system writes it."""
 
     name: str = Field(pattern=r"^[a-z0-9][a-z0-9-]*$")  # the metric dimension and log label
@@ -198,10 +200,16 @@ class ExtraWatch(_Strict):
     # Alternative to `bucket`: the SSM parameter holding the bucket name, so a public config
     # need not name it. Terraform resolves it and grants the read (see WATCH_BUCKETS_ENV).
     bucket_parameter: str | None = None
+    # The repository that owns the watched object, named in the alarm so the reader knows whom
+    # it concerns. Required for an object in another bucket; this lake by default.
+    owner: str = Field(default=LAKE_OWNER, pattern=r"^[a-z0-9][a-z0-9-]*$")
 
     @model_validator(mode="after")
     def _one_source(self) -> ExtraWatch:
         _one_bucket_source(self.bucket, self.bucket_parameter)
+        if (self.bucket or self.bucket_parameter) and "owner" not in self.model_fields_set:
+            msg = f"{self.name}: `owner` is required for a watch outside the lake's bucket"
+            raise ValueError(msg)
         return self
 
     def resolved_bucket(self) -> str | None:

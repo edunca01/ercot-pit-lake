@@ -7,10 +7,13 @@ output "actions_topic_arn" {
 }
 
 output "alarm_names" {
-  value = [
-    aws_cloudwatch_metric_alarm.data_stale.alarm_name,
-    aws_cloudwatch_metric_alarm.report_failed.alarm_name,
-  ]
+  value = concat(
+    [
+      aws_cloudwatch_metric_alarm.data_stale.alarm_name,
+      aws_cloudwatch_metric_alarm.report_failed.alarm_name,
+    ],
+    [for k in sort(keys(aws_cloudwatch_metric_alarm.watch_stale)) : aws_cloudwatch_metric_alarm.watch_stale[k].alarm_name],
+  )
 }
 
 output "freshness_function_name" {

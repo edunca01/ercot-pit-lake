@@ -114,13 +114,13 @@ def watch(**kw: Any) -> ExtraWatch:
     )
 
 
-def test_a_stale_extra_watch_counts(cfg: Settings, lake: Lake) -> None:
+def test_a_stale_extra_watch_does_not_count_as_a_stale_product(cfg: Settings, lake: Lake) -> None:
     all_fresh(cfg, lake)
     lake.write_json("status/consumer.json", {"last_run": (NOW - timedelta(minutes=45)).isoformat()})
     cw = FakeCloudWatch()
     results = fr.publish(with_watches(cfg, watch()), lake, cw, now=NOW)
     m = cw.metrics()
-    assert m[("StaleProducts", None)] == 1
+    assert m[("StaleProducts", None)] == 0
     assert m[("FreshnessMinutes", "consumer")] == pytest.approx(45.0)
     (w,) = [f for f in results if f.kind == "watch"]
     assert w.reason(NOW) == "consumer (45 min > 30)"
@@ -144,7 +144,7 @@ def test_a_fresh_extra_watch_does_not(cfg: Settings, lake: Lake) -> None:
         (b"[1, 2]", "no ISO timestamp in 'last_run'"),
     ],
 )
-def test_a_broken_heartbeat_is_stale(
+def test_a_broken_heartbeat_is_a_stale_watch_not_a_stale_product(
     cfg: Settings, lake: Lake, content: bytes | None, problem: str
 ) -> None:
     all_fresh(cfg, lake)
@@ -155,7 +155,20 @@ def test_a_broken_heartbeat_is_stale(
     (w,) = [f for f in results if f.kind == "watch"]
     assert w.problem is not None
     assert w.problem.startswith(problem)
-    assert cw.metrics()[("StaleProducts", None)] == 1
+    assert w.stale(NOW)  # the watch is stale: its own alarm fires on the missing series
+    m = cw.metrics()
+    assert m[("StaleProducts", None)] == 0
+    assert ("FreshnessMinutes", "consumer") not in m  # no age, no datapoint, no sentinel
+
+
+def test_the_lakes_own_products_still_count_beside_a_watch(cfg: Settings, lake: Lake) -> None:
+    all_fresh(cfg, lake)
+    lake.write_json("status/consumer.json", {"last_run": (NOW - timedelta(minutes=45)).isoformat()})
+    stale_key = next(iter(cfg.products.values())).key
+    (Path(lake.root) / manifest_key(stale_key)).unlink()
+    cw = FakeCloudWatch()
+    fr.publish(with_watches(cfg, watch()), lake, cw, now=NOW)
+    assert cw.metrics()[("StaleProducts", None)] == 1  # the product, not the watch
 
 
 def test_a_watch_in_another_bucket_reads_that_bucket(
@@ -170,7 +183,9 @@ def test_a_watch_in_another_bucket_reads_that_bucket(
         return other
 
     monkeypatch.setattr(fr, "Lake", fake_lake)
-    f = fr.measure_watch(lake, watch(key="hb.json", field="at", bucket="other-bucket"))
+    f = fr.measure_watch(
+        lake, watch(key="hb.json", field="at", bucket="other-bucket", owner="other")
+    )
     assert seen == ["s3://other-bucket"]
     assert (f.problem, f.minutes(NOW)) == (None, 0.0)
 
@@ -188,7 +203,9 @@ def test_a_watch_from_a_parameter_reads_the_resolved_bucket(
 
     monkeypatch.setattr(fr, "Lake", fake_lake)
     monkeypatch.setenv("WATCH_BUCKETS", '{"/p/bucket": "resolved-bucket"}')
-    f = fr.measure_watch(lake, watch(key="hb.json", field="at", bucket_parameter="/p/bucket"))
+    f = fr.measure_watch(
+        lake, watch(key="hb.json", field="at", bucket_parameter="/p/bucket", owner="other")
+    )
     assert seen == ["s3://resolved-bucket"]
     assert (f.problem, f.minutes(NOW)) == (None, 0.0)
 
@@ -202,7 +219,9 @@ def test_an_unresolved_parameter_is_stale_not_the_lake(
         monkeypatch.delenv("WATCH_BUCKETS", raising=False)
     else:
         monkeypatch.setenv("WATCH_BUCKETS", env)
-    f = fr.measure_watch(lake, watch(key="hb.json", field="at", bucket_parameter="/p/bucket"))
+    f = fr.measure_watch(
+        lake, watch(key="hb.json", field="at", bucket_parameter="/p/bucket", owner="other")
+    )
     assert f.problem is not None
     assert "/p/bucket" in f.problem
     assert f.stale(NOW)
@@ -210,9 +229,21 @@ def test_an_unresolved_parameter_is_stale_not_the_lake(
 
 def test_a_watch_gives_one_bucket_source() -> None:
     with pytest.raises(ValidationError, match="not both"):
-        watch(bucket="a", bucket_parameter="/p")
+        watch(bucket="a", bucket_parameter="/p", owner="other")
     assert watch().bucket is None
     assert watch().bucket_parameter is None
+
+
+def test_a_watch_outside_the_lake_names_its_owner() -> None:
+    assert watch().owner == "ercot-pit-lake"  # on the lake's own bucket: this lake
+    assert watch(owner="a-consumer").owner == "a-consumer"
+    assert watch(bucket="b", owner="a-consumer").owner == "a-consumer"
+    with pytest.raises(ValidationError, match="`owner` is required"):
+        watch(bucket="b")
+    with pytest.raises(ValidationError, match="`owner` is required"):
+        watch(bucket_parameter="/p")
+    with pytest.raises(ValidationError, match="String should match pattern"):
+        watch(owner="Not A Repo")
 
 
 def test_watch_names_are_checked(cfg: Settings) -> None:

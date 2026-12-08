@@ -13,6 +13,7 @@ extra_watches:
     field: at
     stale_after_min: 40
     bucket_parameter: /example/consumer/bucket
+    owner: a-consumer
 
 report_sections:
   - title: By parameter

@@ -41,11 +41,26 @@ locals {
 
   # An entry names at most one bucket source; both is ambiguous. An entry with neither reads
   # the lake's own bucket. A parameter that cannot be read fails the plan: it never falls back.
-  extra_entry_errors = [
+  extra_entry_errors = concat([
     for o in local.extra_entries :
     "${try(o.name, o.title)}: give bucket or bucket_parameter, not both"
     if try(o.bucket, null) != null && try(o.bucket_parameter, null) != null
-  ]
+    ], [
+    for w in try(local.config.extra_watches, []) :
+    "${w.name}: owner is required for a watch outside the lake's bucket"
+    if(try(w.bucket, null) != null || try(w.bucket_parameter, null) != null) && try(w.owner, null) == null
+  ])
+
+  # One alarm per watch. An entry that reads another bucket must name its owner (the repository
+  # that owns the object); on the lake's own bucket the owner defaults to this lake.
+  watches = {
+    for w in try(local.config.extra_watches, []) : w.name => {
+      limit = w.stale_after_min
+      owner = try(w.owner, "ercot-pit-lake")
+      key   = w.key
+      field = w.field
+    }
+  }
 
   extra_objects = [
     for o in local.extra_entries : {
@@ -105,6 +120,7 @@ module "observability" {
   schedule_group       = module.compute.schedule_group
   extra_objects        = local.extra_objects
   extra_bucket_names   = local.extra_bucket_names
+  watches              = local.watches
 }
 
 module "ci" {

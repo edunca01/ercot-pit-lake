@@ -14,11 +14,13 @@ Format: [Keep a Changelog](https://keepachangelog.com). Versioning: SemVer on th
   and what `stale_after_min` can sensibly be.
 - Each product has `lookback_min` (default 60). The daily report shows the count of documents
   taken late over the last 24 hours, and the run summary and manifest carry `late_docs` and `late_failed`.
-- `config.yaml` watches the paper battery's heartbeat (`paper-battery-heartbeat`: `manifests/paper/latest.json`, field `run_at`, stale after 1800 minutes) by `bucket_parameter`.
-- `config.yaml` watches the day-ahead forecast's heartbeat (`dam-forecast-hb-north`: `manifests/dam-hb-north/latest.json`, field `last_posted_at`, stale after 1560 minutes) and adds its report section (`reports/dam-hb-north/daily.json`), both by `bucket_parameter`.
+- `config.yaml` watches the paper battery's heartbeat (`battery-paper-run`: `manifests/paper/latest.json`, field `run_at`, stale after 1800 minutes) by `bucket_parameter`.
+- `config.yaml` watches the day-ahead forecast's heartbeat (`forecaster-dam-published`: `manifests/dam-hb-north/latest.json`, field `last_posted_at`, stale after 1560 minutes) and adds its report section (`reports/dam-hb-north/daily.json`), both by `bucket_parameter`.
+- Each `extra_watches` entry has its own CloudWatch alarm (`<prefix>-watch-<name>-stale`) on its existing `FreshnessMinutes` series, with its `stale_after_min` as threshold, 3 of 3 five-minute periods, missing data breaching; no new metric. The entry takes an `owner` (the repository that owns the object), required for a watch outside the lake's bucket and named in the alarm. The observability module takes a `watches` map.
 - `scripts/coverage.py` prints, per product and day, the intervals expected against present and the missing starts, and with `--repair` the posting windows that would repair missing 15-minute documents.
 
 ### Changed
+- A watch no longer counts into `StaleProducts`: it is the lake's own products only, so a consumer's stale heartbeat leaves the lake's data alarm alone. A watch's `FreshnessMinutes` is emitted only when it has an age, as before.
 - The seven-day load forecast, wind and solar reports (`np3-565-cd`, `np4-732-cd`,
   `np4-737-cd`) now hold every hourly posting from 2025-12-01, backfilled from ERCOT's archive.
   Their catalog `collected_from` moves from 2026-09-17 to 2025-12-01T06:00:00Z.
