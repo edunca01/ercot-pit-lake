@@ -15,6 +15,8 @@ Format: [Keep a Changelog](https://keepachangelog.com). Versioning: SemVer on th
 - Each product has `lookback_min` (default 60). The daily report shows the count of documents
   taken late over the last 24 hours, and the run summary and manifest carry `late_docs` and `late_failed`.
 - `config.yaml` watches the paper battery's heartbeat (`paper-battery-heartbeat`: `manifests/paper/latest.json`, field `run_at`, stale after 1800 minutes) by `bucket_parameter`.
+- `config.yaml` watches the day-ahead forecast's heartbeat (`dam-forecast-hb-north`: `manifests/dam-hb-north/latest.json`, field `last_posted_at`, stale after 1560 minutes) and adds its report section (`reports/dam-hb-north/daily.json`), both by `bucket_parameter`.
+- `scripts/coverage.py` prints, per product and day, the intervals expected against present and the missing starts, and with `--repair` the posting windows that would repair missing 15-minute documents.
 
 ### Changed
 - The seven-day load forecast, wind and solar reports (`np3-565-cd`, `np4-732-cd`,

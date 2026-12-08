@@ -64,6 +64,16 @@ extra_watches:
     field: run_at
     stale_after_min: 1800
     bucket_parameter: /ercot-bess-dispatch/bucket
+  # The day-ahead forecast's heartbeat: rewritten by each published forecast, once a day, issued
+  # at 09:00 Central for the next delivery day. A refused forecast publishes nothing, so the
+  # heartbeat ages. 1560 minutes (26 hours) lets the 09:00 issue be up to two hours late and
+  # alarms when a whole day is skipped (the age then passes 26 hours at 11:00 the next day);
+  # the alarm follows about 15 to 20 minutes after that.
+  - name: dam-forecast-hb-north
+    key: manifests/dam-hb-north/latest.json
+    field: last_posted_at
+    stale_after_min: 1560
+    bucket_parameter: /ercot-forecaster/bucket
 
 # Sections of the daily report that other systems fill: a JSON object with optional string lists
 # `problems` (join "needs attention"), `kpis` (Slack and email) and `lines` (email only).
@@ -71,7 +81,10 @@ extra_watches:
 #     key: status/my-report.json   # relative to the lake root, or to the bucket below
 #     bucket: other-bucket         # optional
 #     bucket_parameter: /my/param  # optional, instead of `bucket` (not both); as for watches
-report_sections: []
+report_sections:
+  - title: Day-ahead forecast, HB North
+    key: reports/dam-hb-north/daily.json
+    bucket_parameter: /ercot-forecaster/bucket
 
 lake:
   # Overridden by LAKE_ROOT. A local directory offline, s3://<bucket> when deployed.
